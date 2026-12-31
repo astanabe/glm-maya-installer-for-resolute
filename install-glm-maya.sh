@@ -7,8 +7,8 @@
 #
 # Compiling the engine, downloading the model and writing the engine configuration are left
 # to Maya's own setup (maya.sh).  This installer adds the CUDA toolkit and the other apt
-# packages, the service user, the systemd unit, the nginx site, ufw rules, GPU and network
-# interface selection and uninstall.
+# packages, the service user, the systemd unit, the nginx site, ufw rules, the selection of
+# GPUs and network interfaces, and uninstall.
 #
 # See README.md or --help for the options.
 
@@ -30,7 +30,7 @@ readonly GLMMAYAINS_MARKER=".$GLMMAYAINS_APP_NAME-installation"
 # Project Maya release (pinned).  The archive of the tag is downloaded with curl; it is not
 # verified with a checksum (GitHub does not guarantee that generated archives stay
 # byte-identical).  Everything else is downloaded and verified by Maya's setup.
-readonly GLMMAYAINS_MAYA_VERSION="1.1.63"
+readonly GLMMAYAINS_MAYA_VERSION="1.2.48"
 readonly GLMMAYAINS_MAYA_URL="https://github.com/mw00/project-maya/archive/refs/tags/v$GLMMAYAINS_MAYA_VERSION.tar.gz"
 # The model as it is shown, and the name Maya's server gives it (/v1/models).  Maya's --model
 # takes the setup id of a quantization and the folders are named after Maya's key of it:
@@ -46,8 +46,15 @@ readonly GLMMAYAINS_MIN_COMPUTE_CAP="7.5"
 readonly GLMMAYAINS_DRAFTER_MIN_COMPUTE_CAP="8.0"
 readonly GLMMAYAINS_DRAFTER_LICENSE="CC BY-NC-ND 4.0, non-commercial use only"
 # Maya's speed calibration (--drafting measure) and its tuning (--calibrate) do nothing
-# when the GPU has more than this much memory (MiB) in use.
-readonly GLMMAYAINS_GPU_BUSY_MIB=1024
+# when one of the GPUs has more than this much memory (MiB) in use: more than a display
+# takes, by Maya's reckoning (maya.py, DISPLAY_MIB).
+readonly GLMMAYAINS_GPU_BUSY_MIB=1536
+# Maya splits the layers of the model across this many GPUs at most (--gpus).
+readonly GLMMAYAINS_MAX_GPUS=16
+# The default selection leaves out a GPU with less than this share (percent) of the memory
+# of the largest usable GPU, as Maya's own setup does: such a card gets whole layers of the
+# split like the others and runs out of memory.
+readonly GLMMAYAINS_SMALL_GPU_PERCENT=25
 # The units of deepseek-maya-installer-for-resolute and qwen-strata-installer-for-resolute:
 # never run together with this service.
 readonly GLMMAYAINS_EXCLUSIVE_UNITS="deepseek-maya.service qwen-strata.service"
@@ -60,17 +67,18 @@ readonly GLMMAYAINS_VISION_PACKAGES="ffmpeg"
 
 # Quantizations: "<Maya's setup id (--model)> <Maya's key: the folder under models/ and, in
 # lower case, the name of the configuration> <download, in units of 100 MB> <GPU memory +
-# RAM for the whole model, GB>".  Figures from Maya 1.1.63 (maya.py, docs/MEMORY.md).
+# RAM for the whole model, GB>".  Figures from Maya 1.2.48 (maya.py, docs/MEMORY.md).
 declare -A GLMMAYAINS_QUANT=(
   [Maya-XS]="glm-maya-xs Maya-XS-IQ1_S 734 80"
   [Maya-S24]="glm-maya-s24 Maya-S24 947 102"
   [Maya-S]="glm-maya-s Maya-S-v2-IQ2_XXS 965 104"
   [Maya-M]="glm-maya-m Maya-M 1160 124"
+  [Maya-M-Derisked]="glm-maya-m-derisked Maya-M-Derisked 1160 124"
   [Maya-L]="glm-maya-l Maya-L 1563 164"
 )
-readonly GLMMAYAINS_QUANTS="Maya-XS Maya-S24 Maya-S Maya-M Maya-L"
-# Maya's setup recommends Maya-S24 instead of Maya-S when no GPU has more memory than this
-# (MiB; 24.5 GB).
+readonly GLMMAYAINS_QUANTS="Maya-XS Maya-S24 Maya-S Maya-M Maya-M-Derisked Maya-L"
+# Maya's setup recommends Maya-S24 instead of Maya-S when no GPU in use has more memory than
+# this (MiB; 24.5 GB).
 readonly GLMMAYAINS_S24_MAX_VRAM_MIB=25088
 # Disk space needed besides the model files: drafter, image encoder, pack, kept
 # conversations, llama.cpp source, builds and .venv (bytes).
@@ -92,7 +100,7 @@ readonly GLMMAYAINS_DRAFTING_MODES="skip measure on"
 readonly GLMMAYAINS_HEALTH_TIMEOUT=3600
 
 # Settings: KEY -> default.  Values come from options > environment > install.conf > default.
-# GPU: empty = choose one GPU automatically (see validate_gpus).
+# GPU: empty or "auto" = the default GPUs, "all" = every usable GPU (see validate_gpus).
 readonly GLMMAYAINS_KEYS="DESTDIR USER QUANT GPU CTX_SIZE THINKING DRAFTING WEB_PORT MAYA_PORT INTERFACES WEB_API_KEY AGENT_API_KEY PARALLEL VISION"
 declare -A GLMMAYAINS_DEFAULT=(
   [DESTDIR]=/opt/glm-maya [USER]=glmmaya [QUANT]=Maya-S [GPU]="" [CTX_SIZE]=524288
@@ -103,7 +111,7 @@ declare -A GLMMAYAINS_ARG=() GLMMAYAINS_VAL=() GLMMAYAINS_SAVED=() GLMMAYAINS_FR
 GLMMAYAINS_ACTION=install
 GLMMAYAINS_ASSUME_YES=no
 GLMMAYAINS_OPEN_PORTS=""   # yes/no: open the port in ufw; empty: ask when ufw is active
-GLMMAYAINS_CALIBRATE=""    # yes/no: Maya's tuning in this run; empty: no.  Never saved.
+GLMMAYAINS_CALIBRATE=""    # yes/no: Maya's tuning in this run; empty: yes.  Never saved.
 GLMMAYAINS_INTERACTIVE=no
 [[ -t 0 ]] && GLMMAYAINS_INTERACTIVE=yes
 GLMMAYAINS_UFW_RULES=""    # ufw rules added by the installer: PORT (any interface) or PORT@INTERFACE
@@ -132,12 +140,17 @@ Options asked interactively when not given (environment variable in brackets):
   --destdir DIR            install directory and home of the service user
                            [GLMMAYA_DESTDIR] (default ${GLMMAYAINS_DEFAULT[DESTDIR]})
   --user NAME              service user [GLMMAYA_USER] (default ${GLMMAYAINS_DEFAULT[USER]})
-  --quant TYPE             Maya-XS, Maya-S24, Maya-S, Maya-M or Maya-L (Project
-                           Maya's quantizations) [GLMMAYA_QUANT] (default ${GLMMAYAINS_DEFAULT[QUANT]})
-  --gpu PCI                the GPU used by Maya, by PCI address such as 0000:03:00.0
-                           [GLMMAYA_GPU] (default: the largest memory, then the most
-                           free memory, then the lowest PCI address; asked when two
-                           or more GPUs are usable)
+  --quant TYPE             Maya-XS, Maya-S24, Maya-S, Maya-M, Maya-M-Derisked or
+                           Maya-L (Project Maya's quantizations; Maya-M-Derisked
+                           is Maya-M with its weights edited so that it refuses
+                           less, experimental) [GLMMAYA_QUANT] (default ${GLMMAYAINS_DEFAULT[QUANT]})
+  --gpu PCI[,PCI...]|auto|all
+                           the GPUs used by Maya, by PCI address such as
+                           0000:03:00.0; several GPUs share the layers of the
+                           model [GLMMAYA_GPU] (default, and auto: every usable
+                           NVIDIA GPU but those with less than a quarter of the
+                           memory of the largest one; all: those too; asked when
+                           two or more GPUs are usable)
   --ctx-size N             maximum context in tokens: 262144 (256K), 524288 (512K),
                            786432 (768K; not mentioned by the Maya project) or
                            1048576 (1M) [GLMMAYA_CTX_SIZE] (default ${GLMMAYAINS_DEFAULT[CTX_SIZE]})
@@ -145,13 +158,14 @@ Options asked interactively when not given (environment variable in brackets):
                            high or max [GLMMAYA_THINKING] (default ${GLMMAYAINS_DEFAULT[THINKING]})
   --drafting skip|measure|on
                            the DFlash2 drafter: skip = not used, nothing is
-                           downloaded or measured; measure = Maya downloads it,
-                           measures it (5 to 20 minutes) and keeps it only if it
-                           is faster; on = used without measuring
-                           [GLMMAYA_DRAFTING] (default ${GLMMAYAINS_DEFAULT[DRAFTING]})
+                           downloaded or measured (on two GPUs or more the model
+                           drafts with its own MTP block, on one GPU not at all);
+                           measure = Maya downloads it, measures it (5 to 20
+                           minutes) and keeps it only if it is faster; on = used
+                           without measuring [GLMMAYA_DRAFTING] (default ${GLMMAYAINS_DEFAULT[DRAFTING]})
                            The drafter's license is CC BY-NC-ND 4.0:
-                           non-commercial use only.  It needs an RTX 30 series
-                           GPU or newer and --parallel 1.
+                           non-commercial use only.  It needs GPUs of the RTX 30
+                           series or newer (all of them) and --parallel 1.
   --web-port PORT          web server (nginx) port [GLMMAYA_WEB_PORT] (default ${GLMMAYAINS_DEFAULT[WEB_PORT]})
   --interfaces all|IF[,IF...]
                            network interfaces on which the web server accepts
@@ -174,9 +188,11 @@ Options that are never asked:
                            pictures and video can be read; installs ffmpeg
   --no-vision              text only [GLMMAYA_VISION=yes|no] (default ${GLMMAYAINS_DEFAULT[VISION]})
   --calibrate              let Maya tune the engine for this machine in this run
-                           (10 to 15 minutes; needs the GPU free)
-  --no-calibrate           do not (default) [GLMMAYA_CALIBRATE=yes|no]
-                           Not remembered: give it again when it is wanted again.
+                           (10 to 15 minutes; needs the GPUs free) (default)
+  --no-calibrate           do not: Maya uses the result of an earlier tuning of
+                           the same machine and settings, if it has one
+                           [GLMMAYA_CALIBRATE=yes|no]
+                           Not remembered: every run tunes unless it is given.
   --maya-port PORT         port of Maya on 127.0.0.1 [GLMMAYA_MAYA_PORT] (default ${GLMMAYAINS_DEFAULT[MAYA_PORT]})
 
 Actions:
@@ -388,7 +404,7 @@ resolve_values() {
     GLMMAYAINS_CALIBRATE=$(yesno "$GLMMAYA_CALIBRATE")
     [[ -n $GLMMAYAINS_CALIBRATE ]] || die "invalid value for GLMMAYA_CALIBRATE: $GLMMAYA_CALIBRATE (use yes or no)"
   fi
-  [[ -n $GLMMAYAINS_CALIBRATE ]] || GLMMAYAINS_CALIBRATE=no
+  [[ -n $GLMMAYAINS_CALIBRATE ]] || GLMMAYAINS_CALIBRATE=yes
   for GLMMAYAINS_key in WEB_API_KEY AGENT_API_KEY VISION; do
     GLMMAYAINS_b=$(yesno "${GLMMAYAINS_VAL[$GLMMAYAINS_key]}")
     [[ -n $GLMMAYAINS_b ]] || die "invalid value for GLMMAYA_$GLMMAYAINS_key: ${GLMMAYAINS_VAL[$GLMMAYAINS_key]} (use yes or no)"
@@ -399,9 +415,11 @@ resolve_values() {
 
 # ------------------------------------------------------------- GPU selection
 #
-# The model runs on one NVIDIA GPU.  It is selected by PCI address (stable across reboots)
-# and converted to the nvidia-smi index, which is what Maya's --gpu takes, when Maya's
-# setup is run.
+# The model runs on one NVIDIA GPU, or with its layers split across several.  Usable are the
+# NVIDIA GPUs that answer to nvidia-smi and that CUDA 13 can compile for (compute capability
+# GLMMAYAINS_MIN_COMPUTE_CAP or higher).  By default all of them are used; any of them can be
+# selected.  GPUs are selected by PCI address (stable across reboots) and converted to the
+# nvidia-smi indexes, which is what Maya's --gpu and --gpus take, when Maya's setup is run.
 
 # Print the makers of display controllers (nvidia, amd, intel) found on PCI.
 gpu_vendors() {
@@ -438,39 +456,118 @@ nvidia_devices() {
   return 0
 }
 
-# Print "nvidia<TAB>PCI address<TAB>total MiB<TAB>used MiB<TAB>name" for each GPU Maya can
-# use (NVIDIA GPUs that answer to nvidia-smi).
-gpu_candidates() {
-  local GLMMAYAINS_out GLMMAYAINS_pci GLMMAYAINS_total GLMMAYAINS_used GLMMAYAINS_name
+# Print "PCI address<TAB>compute capability" (e.g. 8.6) for each NVIDIA GPU whose compute
+# capability nvidia-smi reports.
+gpu_caps() {
+  local GLMMAYAINS_out GLMMAYAINS_pci GLMMAYAINS_cap
+  GLMMAYAINS_out=$(nvidia-smi --query-gpu=pci.bus_id,compute_cap --format=csv,noheader 2>/dev/null) || return 0
+  while IFS=, read -r GLMMAYAINS_pci GLMMAYAINS_cap; do
+    GLMMAYAINS_pci=$(normalize_pci "$(trim "$GLMMAYAINS_pci")"); GLMMAYAINS_cap=$(trim "$GLMMAYAINS_cap")
+    [[ -n $GLMMAYAINS_pci && $GLMMAYAINS_cap =~ ^[0-9]+\.[0-9]+$ ]] && printf '%s\t%s\n' "$GLMMAYAINS_pci" "$GLMMAYAINS_cap"
+  done <<<"$GLMMAYAINS_out"
+  return 0
+}
+
+# Print "nvidia<TAB>PCI address<TAB>total MiB<TAB>used MiB<TAB>name<TAB>compute capability"
+# for each NVIDIA GPU that answers to nvidia-smi, in the order of nvidia-smi.  The compute
+# capability is "-" when nvidia-smi does not report it; no field is empty.
+gpu_all() {
+  local GLMMAYAINS_out GLMMAYAINS_caps GLMMAYAINS_pci GLMMAYAINS_total GLMMAYAINS_used GLMMAYAINS_name GLMMAYAINS_cap
   command -v nvidia-smi >/dev/null 2>&1 || return 0
   GLMMAYAINS_out=$(nvidia-smi --query-gpu=pci.bus_id,memory.total,memory.used,name --format=csv,noheader,nounits 2>/dev/null) || GLMMAYAINS_out=""
+  GLMMAYAINS_caps=$(gpu_caps)
   while IFS=, read -r GLMMAYAINS_pci GLMMAYAINS_total GLMMAYAINS_used GLMMAYAINS_name; do
     GLMMAYAINS_pci=$(normalize_pci "$(trim "$GLMMAYAINS_pci")")
     GLMMAYAINS_total=$(trim "$GLMMAYAINS_total"); GLMMAYAINS_used=$(trim "$GLMMAYAINS_used")
     [[ -n $GLMMAYAINS_pci && $GLMMAYAINS_total =~ ^[0-9]+$ ]] || continue
     [[ $GLMMAYAINS_used =~ ^[0-9]+$ ]] || GLMMAYAINS_used=0
-    printf 'nvidia\t%s\t%s\t%s\t%s\n' "$GLMMAYAINS_pci" "$GLMMAYAINS_total" "$GLMMAYAINS_used" "$(trim "$GLMMAYAINS_name")"
+    GLMMAYAINS_name=$(trim "$GLMMAYAINS_name")
+    GLMMAYAINS_cap=$(awk -F '\t' -v p="$GLMMAYAINS_pci" '$1 == p {print $2; exit}' <<<"$GLMMAYAINS_caps")
+    printf 'nvidia\t%s\t%s\t%s\t%s\t%s\n' "$GLMMAYAINS_pci" "$GLMMAYAINS_total" "$GLMMAYAINS_used" "${GLMMAYAINS_name:-NVIDIA GPU}" "${GLMMAYAINS_cap:--}"
   done <<<"$GLMMAYAINS_out"
   return 0
 }
 
-# gpu_ranked CANDIDATES: sort the candidates by preference: the largest memory, then the
-# most free memory, then the PCI address.
-gpu_ranked() {
-  [[ -n $1 ]] || return 0
-  awk -F '\t' -v OFS='\t' '{print $0, $3 - $4}' <<<"$1" \
-    | LC_ALL=C sort -t $'\t' -k1,1r -k3,3nr -k6,6nr -k2,2 | cut -f1-5
+# Print the lines of gpu_all for the GPUs Maya can use: those CUDA 13 can compile for.  A
+# GPU whose compute capability is not reported counts as usable (preflight warns).
+gpu_candidates() {
+  local GLMMAYAINS_line GLMMAYAINS_cap
+  while IFS= read -r GLMMAYAINS_line; do
+    [[ -n $GLMMAYAINS_line ]] || continue
+    GLMMAYAINS_cap=${GLMMAYAINS_line##*$'\t'}
+    [[ $GLMMAYAINS_cap == - ]] || version_ge "$GLMMAYAINS_cap" "$GLMMAYAINS_MIN_COMPUTE_CAP" || continue
+    printf '%s\n' "$GLMMAYAINS_line"
+  done <<<"$(gpu_all)"
+  return 0
 }
 
-# gpu_selected CANDIDATES: print the candidate line of the GPU in VAL[GPU].
+# Print the lines of gpu_all for the NVIDIA GPUs that are too old for CUDA 13.
+gpu_too_old() {
+  local GLMMAYAINS_line GLMMAYAINS_cap
+  while IFS= read -r GLMMAYAINS_line; do
+    [[ -n $GLMMAYAINS_line ]] || continue
+    GLMMAYAINS_cap=${GLMMAYAINS_line##*$'\t'}
+    [[ $GLMMAYAINS_cap != - ]] || continue
+    version_ge "$GLMMAYAINS_cap" "$GLMMAYAINS_MIN_COMPUTE_CAP" || printf '%s\n' "$GLMMAYAINS_line"
+  done <<<"$(gpu_all)"
+  return 0
+}
+
+# gpu_sorted LINES: candidate lines in the order Maya's own setup gives the GPUs of a split:
+# the largest memory first (in whole GB), then the PCI address.  The first GPU leads.
+gpu_sorted() {
+  [[ -n $1 ]] || return 0
+  awk -F '\t' -v OFS='\t' '{print int($3 / 1024 + 0.5), $0}' <<<"$1" \
+    | LC_ALL=C sort -t $'\t' -k1,1nr -k3,3 | cut -f2-
+}
+
+# gpu_default CANDIDATES: the candidate lines of the default selection, in Maya's order:
+# every usable GPU, but not one with less than a quarter of the memory of the largest one,
+# and GLMMAYAINS_MAX_GPUS at most.
+gpu_default() {
+  local GLMMAYAINS_lines
+  [[ -n $1 ]] || return 0
+  GLMMAYAINS_lines=$(awk -F '\t' -v pct="$GLMMAYAINS_SMALL_GPU_PERCENT" '
+    { line[++n] = $0; total[n] = $3 + 0; if (total[n] > max) max = total[n] }
+    END { for (i = 1; i <= n; i++) if (total[i] * 100 >= max * pct) print line[i] }' <<<"$1")
+  gpu_sorted "$GLMMAYAINS_lines" | sed -n "1,${GLMMAYAINS_MAX_GPUS}p"
+}
+
+# gpu_selected CANDIDATES: print the candidate lines of the GPUs in VAL[GPU], in its order.
 gpu_selected() {
-  awk -F '\t' -v p="${GLMMAYAINS_VAL[GPU]}" '$2 == p' <<<"$1"
+  local GLMMAYAINS_p
+  for GLMMAYAINS_p in ${GLMMAYAINS_VAL[GPU]//,/ }; do
+    awk -F '\t' -v p="$GLMMAYAINS_p" '$2 == p' <<<"$1"
+  done
+}
+
+# gpu_wanted CANDIDATES: the candidate lines of the GPUs that VAL[GPU] names when every one
+# of them is usable, else those of the default selection ("all": every candidate).  For
+# what is shown before the GPUs are validated; it prints no messages.
+gpu_wanted() {
+  local GLMMAYAINS_tok GLMMAYAINS_a GLMMAYAINS_line GLMMAYAINS_lines=""
+  if [[ ${GLMMAYAINS_VAL[GPU],,} == all ]]; then
+    [[ -z $1 ]] || printf '%s\n' "$1"
+    return 0
+  fi
+  for GLMMAYAINS_tok in ${GLMMAYAINS_VAL[GPU]//,/ }; do
+    GLMMAYAINS_a=$(normalize_pci "$GLMMAYAINS_tok")
+    GLMMAYAINS_line=""
+    [[ -z $GLMMAYAINS_a ]] || GLMMAYAINS_line=$(awk -F '\t' -v p="$GLMMAYAINS_a" '$2 == p' <<<"$1")
+    if [[ -z $GLMMAYAINS_line ]]; then GLMMAYAINS_lines=""; break; fi
+    GLMMAYAINS_lines+="${GLMMAYAINS_lines:+$'\n'}$GLMMAYAINS_line"
+  done
+  [[ -n $GLMMAYAINS_lines ]] || GLMMAYAINS_lines=$(gpu_default "$1")
+  [[ -z $GLMMAYAINS_lines ]] || printf '%s\n' "$GLMMAYAINS_lines"
 }
 
 # Stop early when Maya has nothing to run on: it has no CPU-only engine.
 require_gpu() {
-  local GLMMAYAINS_vendors
+  local GLMMAYAINS_vendors GLMMAYAINS_old
   [[ -z $(gpu_candidates) ]] || return 0
+  GLMMAYAINS_old=$(gpu_too_old | awk -F '\t' '{printf "%s%s (%s, compute capability %s)", (NR > 1 ? ", " : ""), $2, $5, $6}')
+  [[ -z $GLMMAYAINS_old ]] \
+    || die "no NVIDIA GPU of this machine can be used: $GLMMAYAINS_old. CUDA 13 cannot compile for a compute capability below $GLMMAYAINS_MIN_COMPUTE_CAP; a GPU of the RTX 20 series or newer is needed"
   GLMMAYAINS_vendors=$(gpu_vendors | paste -sd, -)
   if [[ $GLMMAYAINS_vendors == *nvidia* ]]; then
     die "an NVIDIA GPU was found but nvidia-smi does not work; install the NVIDIA driver $GLMMAYAINS_NVIDIA_MIN_DRIVER or later first (e.g. sudo ubuntu-drivers install), reboot and re-run"
@@ -478,32 +575,48 @@ require_gpu() {
   die "no NVIDIA GPU was found (detected: ${GLMMAYAINS_vendors:-none}); this installer needs an NVIDIA GPU of the RTX 20 series or newer"
 }
 
-# Check VAL[GPU] (one PCI address) or choose the default GPU.
+# Check VAL[GPU] (PCI addresses separated by commas, "auto" or "all") or choose the default
+# GPUs, and put them in Maya's order.
 validate_gpus() {
-  local GLMMAYAINS_v=${GLMMAYAINS_VAL[GPU],,} GLMMAYAINS_cands GLMMAYAINS_list GLMMAYAINS_a=""
+  local GLMMAYAINS_v=${GLMMAYAINS_VAL[GPU],,} GLMMAYAINS_cands GLMMAYAINS_list GLMMAYAINS_tok GLMMAYAINS_a GLMMAYAINS_sel="" GLMMAYAINS_lines GLMMAYAINS_old GLMMAYAINS_set=() GLMMAYAINS_from=${GLMMAYAINS_FROM_USER[GPU]:-}
   GLMMAYAINS_cands=$(gpu_candidates)
   [[ -n $GLMMAYAINS_cands ]] || die "no GPU that Maya can use was found"
   GLMMAYAINS_list=$(cut -f2 <<<"$GLMMAYAINS_cands")
-  if [[ -n $GLMMAYAINS_v ]]; then
-    [[ $GLMMAYAINS_v != all && $GLMMAYAINS_v != *,* && $GLMMAYAINS_v != *[[:space:]]* ]] \
-      || die "--gpu takes one GPU: this installer runs the model on a single GPU (given: ${GLMMAYAINS_VAL[GPU]})"
-    GLMMAYAINS_a=$(normalize_pci "$GLMMAYAINS_v")
-    [[ -n $GLMMAYAINS_a ]] || die "invalid PCI address in --gpu: ${GLMMAYAINS_VAL[GPU]} (use e.g. 0000:03:00.0)"
+  [[ $GLMMAYAINS_v != auto ]] || GLMMAYAINS_v=""
+  [[ $GLMMAYAINS_v != all ]] || GLMMAYAINS_v=$(paste -sd, - <<<"$GLMMAYAINS_list")
+  for GLMMAYAINS_tok in ${GLMMAYAINS_v//,/ }; do
+    GLMMAYAINS_a=$(normalize_pci "$GLMMAYAINS_tok")
+    [[ -n $GLMMAYAINS_a ]] || die "invalid PCI address in --gpu: $GLMMAYAINS_tok (use e.g. 0000:03:00.0, several separated by commas, or auto or all)"
     if ! grep -qx "$GLMMAYAINS_a" <<<"$GLMMAYAINS_list"; then
-      if [[ -n ${GLMMAYAINS_FROM_USER[GPU]:-} ]]; then
+      if [[ -n $GLMMAYAINS_from ]]; then
+        GLMMAYAINS_old=$(gpu_too_old | awk -F '\t' -v p="$GLMMAYAINS_a" '$2 == p {printf "%s, compute capability %s", $5, $6}')
+        [[ -z $GLMMAYAINS_old ]] \
+          || die "GPU $GLMMAYAINS_a ($GLMMAYAINS_old) cannot be used: CUDA 13 cannot compile for a compute capability below $GLMMAYAINS_MIN_COMPUTE_CAP (usable: $(paste -sd' ' <<<"$GLMMAYAINS_list"))"
         die "GPU $GLMMAYAINS_a is not an NVIDIA GPU that answers to nvidia-smi (usable: $(paste -sd' ' <<<"$GLMMAYAINS_list"))"
       fi
-      warn "the saved GPU selection ($GLMMAYAINS_v) does not match this machine; choosing a GPU again"
-      GLMMAYAINS_a=""
+      warn "the saved GPU selection ($GLMMAYAINS_v) does not match this machine; choosing the GPUs again"
+      GLMMAYAINS_sel=""
+      break
     fi
+    [[ ",$GLMMAYAINS_sel," == *",$GLMMAYAINS_a,"* ]] || GLMMAYAINS_sel+="${GLMMAYAINS_sel:+,}$GLMMAYAINS_a"
+  done
+  if [[ -n $GLMMAYAINS_sel ]]; then
+    GLMMAYAINS_VAL[GPU]=$GLMMAYAINS_sel
+    GLMMAYAINS_lines=$(gpu_selected "$GLMMAYAINS_cands")
+  else
+    GLMMAYAINS_lines=$(gpu_default "$GLMMAYAINS_cands")
   fi
-  [[ -n $GLMMAYAINS_a ]] || GLMMAYAINS_a=$(gpu_ranked "$GLMMAYAINS_cands" | sed -n '1p' | cut -f2)
-  GLMMAYAINS_VAL[GPU]=$GLMMAYAINS_a
+  GLMMAYAINS_VAL[GPU]=$(gpu_sorted "$GLMMAYAINS_lines" | cut -f2 | paste -sd, -)
+  read -r -a GLMMAYAINS_set <<<"${GLMMAYAINS_VAL[GPU]//,/ }"
+  ((${#GLMMAYAINS_set[@]} >= 1)) || die "no GPU that Maya can use was found"
+  ((${#GLMMAYAINS_set[@]} <= GLMMAYAINS_MAX_GPUS)) \
+    || die "${#GLMMAYAINS_set[@]} GPUs are selected: Maya splits the model across $GLMMAYAINS_MAX_GPUS at most; name them with --gpu"
 }
 
-# Ask which GPU to use when two or more are usable.
+# Ask which GPUs to use when two or more are usable: all of them are listed with numbers, and
+# the default answer is the numbers of the default selection (or of the installation before).
 prompt_gpus() {
-  local GLMMAYAINS_cands GLMMAYAINS_pcis=() GLMMAYAINS_pci GLMMAYAINS_total GLMMAYAINS_used GLMMAYAINS_name GLMMAYAINS_i GLMMAYAINS_default="" GLMMAYAINS_answer
+  local GLMMAYAINS_cands GLMMAYAINS_pcis=() GLMMAYAINS_pci GLMMAYAINS_total GLMMAYAINS_used GLMMAYAINS_name GLMMAYAINS_cap GLMMAYAINS_i GLMMAYAINS_default="" GLMMAYAINS_answer GLMMAYAINS_tok GLMMAYAINS_sel GLMMAYAINS_ok GLMMAYAINS_old
   [[ -z ${GLMMAYAINS_FROM_USER[GPU]:-} && $GLMMAYAINS_INTERACTIVE == yes ]] || return 0
   GLMMAYAINS_cands=$(gpu_candidates)
   while IFS=$'\t' read -r _ GLMMAYAINS_pci _; do
@@ -511,54 +624,87 @@ prompt_gpus() {
     GLMMAYAINS_pcis+=("$GLMMAYAINS_pci")
   done <<<"$GLMMAYAINS_cands"
   ((${#GLMMAYAINS_pcis[@]} >= 2)) || return 0
-  echo "GPUs that Maya can use (the model runs on one of them):"
+  echo "GPUs that Maya can use (the layers of the model are split across the selected ones):"
   GLMMAYAINS_i=0
-  while IFS=$'\t' read -r _ GLMMAYAINS_pci GLMMAYAINS_total GLMMAYAINS_used GLMMAYAINS_name; do
+  while IFS=$'\t' read -r _ GLMMAYAINS_pci GLMMAYAINS_total GLMMAYAINS_used GLMMAYAINS_name GLMMAYAINS_cap; do
     [[ -n $GLMMAYAINS_pci ]] || continue
     GLMMAYAINS_i=$((GLMMAYAINS_i + 1))
-    printf '  %d) %s  %s (%s MiB, %s MiB in use)\n' "$GLMMAYAINS_i" "$GLMMAYAINS_pci" "$GLMMAYAINS_name" "$GLMMAYAINS_total" "$GLMMAYAINS_used"
+    printf '  %d) %s  %s (%s MiB, %s MiB in use, compute capability %s)\n' "$GLMMAYAINS_i" "$GLMMAYAINS_pci" "$GLMMAYAINS_name" "$GLMMAYAINS_total" "$GLMMAYAINS_used" "$GLMMAYAINS_cap"
   done <<<"$GLMMAYAINS_cands"
+  GLMMAYAINS_old=$(gpu_too_old | awk -F '\t' '{printf "%s%s %s (compute capability %s)", (NR > 1 ? ", " : ""), $2, $5, $6}')
+  [[ -z $GLMMAYAINS_old ]] || echo "Not usable, too old for CUDA 13: $GLMMAYAINS_old"
   for GLMMAYAINS_i in "${!GLMMAYAINS_pcis[@]}"; do
-    [[ ${GLMMAYAINS_VAL[GPU]} != "${GLMMAYAINS_pcis[$GLMMAYAINS_i]}" ]] || GLMMAYAINS_default=$((GLMMAYAINS_i + 1))
+    [[ ",${GLMMAYAINS_VAL[GPU]}," != *",${GLMMAYAINS_pcis[$GLMMAYAINS_i]},"* ]] || GLMMAYAINS_default+="${GLMMAYAINS_default:+,}$((GLMMAYAINS_i + 1))"
   done
   while :; do
-    read -r -p "GPU to use (one number) [$GLMMAYAINS_default]: " GLMMAYAINS_answer || die "no input"
+    read -r -p "GPUs to use (numbers such as 1,2, or all) [$GLMMAYAINS_default]: " GLMMAYAINS_answer || die "no input"
     GLMMAYAINS_answer=$(trim "$GLMMAYAINS_answer")
     GLMMAYAINS_answer=${GLMMAYAINS_answer:-$GLMMAYAINS_default}
-    if [[ $GLMMAYAINS_answer =~ ^[0-9]+$ ]] && ((GLMMAYAINS_answer >= 1 && GLMMAYAINS_answer <= ${#GLMMAYAINS_pcis[@]})); then
-      GLMMAYAINS_VAL[GPU]=${GLMMAYAINS_pcis[$((GLMMAYAINS_answer - 1))]}
+    if [[ ${GLMMAYAINS_answer,,} == all ]]; then
+      GLMMAYAINS_VAL[GPU]=$(IFS=,; echo "${GLMMAYAINS_pcis[*]}")
       break
     fi
-    warn "answer one number between 1 and ${#GLMMAYAINS_pcis[@]}"
+    GLMMAYAINS_sel=""; GLMMAYAINS_ok=yes
+    for GLMMAYAINS_tok in ${GLMMAYAINS_answer//,/ }; do
+      if [[ $GLMMAYAINS_tok =~ ^[0-9]{1,4}$ ]] && ((10#$GLMMAYAINS_tok >= 1 && 10#$GLMMAYAINS_tok <= ${#GLMMAYAINS_pcis[@]})); then
+        GLMMAYAINS_i=$((10#$GLMMAYAINS_tok - 1))
+        [[ ",$GLMMAYAINS_sel," == *",${GLMMAYAINS_pcis[$GLMMAYAINS_i]},"* ]] || GLMMAYAINS_sel+="${GLMMAYAINS_sel:+,}${GLMMAYAINS_pcis[$GLMMAYAINS_i]}"
+      else
+        GLMMAYAINS_ok=no
+      fi
+    done
+    if [[ $GLMMAYAINS_ok == yes && -n $GLMMAYAINS_sel ]]; then
+      GLMMAYAINS_VAL[GPU]=$GLMMAYAINS_sel
+      break
+    fi
+    warn "answer all, or numbers between 1 and ${#GLMMAYAINS_pcis[@]} separated by commas"
   done
   validate_gpus
 }
 
-gpu_label() {
+# Print the selected GPUs, one per line.
+gpu_lines() {
   gpu_selected "$(gpu_candidates)" | awk -F '\t' '{printf "%s (%s, %s MiB)\n", $2, $5, $3}'
 }
 
-# Print the nvidia-smi index of the selected GPU, as Maya's --gpu takes it.
-gpu_index() {
-  local GLMMAYAINS_id
-  GLMMAYAINS_id=$(awk -F '\t' -v p="${GLMMAYAINS_VAL[GPU]}" '$2 == p {print $1; exit}' <<<"$(nvidia_devices)")
-  [[ -n $GLMMAYAINS_id ]] || die "GPU ${GLMMAYAINS_VAL[GPU]} was not found among the NVIDIA GPUs; re-run the installer and select the GPU again"
-  echo "$GLMMAYAINS_id"
+# Print the selected GPUs on one line.
+gpu_label() {
+  local GLMMAYAINS_l
+  GLMMAYAINS_l=$(gpu_lines | paste -sd'|' -)
+  echo "${GLMMAYAINS_l//|/ + }"
 }
 
-# Print the CUDA compute capability (e.g. 8.6) of the selected GPU, or nothing when
-# nvidia-smi does not report it.
+# How many GPUs are selected.
+gpu_count() {
+  local GLMMAYAINS_set=()
+  read -r -a GLMMAYAINS_set <<<"${GLMMAYAINS_VAL[GPU]//,/ }"
+  echo "${#GLMMAYAINS_set[@]}"
+}
+
+# Print the nvidia-smi indexes of the selected GPUs, separated by commas and in the order of
+# the selection, as Maya's --gpu (one) and --gpus (several) take them.
+gpu_indexes() {
+  local GLMMAYAINS_devs GLMMAYAINS_p GLMMAYAINS_id GLMMAYAINS_out=""
+  GLMMAYAINS_devs=$(nvidia_devices)
+  for GLMMAYAINS_p in ${GLMMAYAINS_VAL[GPU]//,/ }; do
+    GLMMAYAINS_id=$(awk -F '\t' -v p="$GLMMAYAINS_p" '$2 == p {print $1; exit}' <<<"$GLMMAYAINS_devs")
+    [[ -n $GLMMAYAINS_id ]] || die "GPU $GLMMAYAINS_p was not found among the NVIDIA GPUs; re-run the installer and select the GPUs again"
+    GLMMAYAINS_out+="${GLMMAYAINS_out:+,}$GLMMAYAINS_id"
+  done
+  [[ -n $GLMMAYAINS_out ]] || die "no GPU is selected; re-run the installer and select the GPUs again"
+  echo "$GLMMAYAINS_out"
+}
+
+# Print the lowest CUDA compute capability (e.g. 8.6) among the selected GPUs, or nothing
+# when nvidia-smi reports it for none of them.
 gpu_compute_cap() {
-  local GLMMAYAINS_out GLMMAYAINS_pci GLMMAYAINS_cap
-  GLMMAYAINS_out=$(nvidia-smi --query-gpu=pci.bus_id,compute_cap --format=csv,noheader 2>/dev/null) || return 0
-  while IFS=, read -r GLMMAYAINS_pci GLMMAYAINS_cap; do
-    GLMMAYAINS_pci=$(normalize_pci "$(trim "$GLMMAYAINS_pci")"); GLMMAYAINS_cap=$(trim "$GLMMAYAINS_cap")
-    if [[ $GLMMAYAINS_pci == "${GLMMAYAINS_VAL[GPU]}" && $GLMMAYAINS_cap =~ ^[0-9]+\.[0-9]+$ ]]; then
-      echo "$GLMMAYAINS_cap"
-      return 0
-    fi
-  done <<<"$GLMMAYAINS_out"
-  return 0
+  gpu_selected "$(gpu_candidates)" | cut -f6 | grep -E '^[0-9]+\.[0-9]+$' | sort -V | sed -n '1p' || true
+}
+
+# Print the PCI addresses of the selected GPUs whose compute capability is not reported,
+# separated by ", ".
+gpu_cap_unknown() {
+  gpu_selected "$(gpu_candidates)" | awk -F '\t' '$6 == "-" {printf "%s%s", (n++ ? ", " : ""), $2}'
 }
 
 # Print the NVIDIA driver version (the oldest if the GPUs disagree), or nothing.
@@ -681,18 +827,16 @@ prompt_interfaces() {
 
 # ------------------------------------------------------------------ prompts
 
-# Does Maya's own setup recommend Maya-S24 instead of Maya-S here?  Its rule: no GPU has
-# more than 24.5 GB.  The quantization is asked before the GPU, so every usable GPU counts,
-# unless --gpu names one.
+# Does Maya's own setup recommend Maya-S24 instead of Maya-S here?  Its rule: no GPU in use
+# has more than 24.5 GB.  The quantization is asked before the GPUs, so the GPUs are those of
+# --gpu or of the installation before, else the default selection.
 s24_recommended() {
-  local GLMMAYAINS_only="" GLMMAYAINS_pci GLMMAYAINS_total GLMMAYAINS_n=0
-  [[ -z ${GLMMAYAINS_FROM_USER[GPU]:-} ]] || GLMMAYAINS_only=$(normalize_pci "${GLMMAYAINS_VAL[GPU]}")
-  while IFS=$'\t' read -r _ GLMMAYAINS_pci GLMMAYAINS_total _; do
-    [[ -n $GLMMAYAINS_pci ]] || continue
-    [[ -z ${GLMMAYAINS_FROM_USER[GPU]:-} || $GLMMAYAINS_pci == "$GLMMAYAINS_only" ]] || continue
+  local GLMMAYAINS_total GLMMAYAINS_n=0
+  while IFS=$'\t' read -r _ _ GLMMAYAINS_total _; do
+    [[ $GLMMAYAINS_total =~ ^[0-9]+$ ]] || continue
     ((GLMMAYAINS_total <= GLMMAYAINS_S24_MAX_VRAM_MIB)) || return 1
     GLMMAYAINS_n=$((GLMMAYAINS_n + 1))
-  done <<<"$(gpu_candidates)"
+  done <<<"$(gpu_wanted "$(gpu_candidates)")"
   ((GLMMAYAINS_n > 0))
 }
 
@@ -703,17 +847,18 @@ prompt_values() {
   ask USER "Service user"
   if [[ -z ${GLMMAYAINS_FROM_USER[QUANT]:-} ]]; then
     for GLMMAYAINS_q in $GLMMAYAINS_QUANTS; do
-      GLMMAYAINS_list+=$(printf '  %-9s download %5s GB, GPU memory + RAM for the whole model about %3s GB' "$GLMMAYAINS_q" "$(quant_download "$GLMMAYAINS_q")" "$(quant_field 4 "$GLMMAYAINS_q")")$'\n'
+      GLMMAYAINS_list+=$(printf '  %-15s download %5s GB, GPU memory + RAM for the whole model about %3s GB' "$GLMMAYAINS_q" "$(quant_download "$GLMMAYAINS_q")" "$(quant_field 4 "$GLMMAYAINS_q")")$'\n'
     done
+    GLMMAYAINS_list+="Maya-M-Derisked is Maya-M with its weights edited so that it refuses less (experimental)."$'\n'
     if s24_recommended; then
-      GLMMAYAINS_list+="Maya's own setup recommends Maya-S24 instead of Maya-S for a GPU of 24 GB or less (about 14% faster there)."$'\n'
+      GLMMAYAINS_list+="Maya's own setup recommends Maya-S24 instead of Maya-S for GPUs of 24 GB or less (about 14% faster there)."$'\n'
     fi
   fi
   ask QUANT "Quantization" "Quantizations of $GLMMAYAINS_MODEL by Project Maya (larger is closer to the original and needs more memory):"$'\n'"${GLMMAYAINS_list%$'\n'}"
   ask CTX_SIZE "Maximum context in tokens" "Context sizes: 262144 (256K), 524288 (512K), 786432 (768K; not mentioned by the Maya project), 1048576 (1M)"
   ask THINKING "Thinking level (none, low, high, max)"
   ask DRAFTING "Drafting (skip, measure, on)" "Drafting with the DFlash2 drafter, whose license is $GLMMAYAINS_DRAFTER_LICENSE:
-  skip     no drafter; nothing is downloaded or measured
+  skip     no drafter; nothing is downloaded or measured (on two GPUs or more the model drafts with its own MTP block)
   measure  Maya downloads it (0.7 GB), measures it (5 to 20 minutes) and keeps it only if it is faster
   on       Maya downloads it and uses it without measuring"
   ask WEB_PORT "Web server port"
@@ -771,15 +916,18 @@ drafting_label() {
   case ${GLMMAYAINS_VAL[DRAFTING]} in
     measure) echo "measure (DFlash2 drafter, kept only if it is faster; license: $GLMMAYAINS_DRAFTER_LICENSE)" ;;
     on) echo "on (DFlash2 drafter; license: $GLMMAYAINS_DRAFTER_LICENSE)" ;;
-    *) echo "skip (no drafter)" ;;
+    *) echo "skip (no DFlash2 drafter)" ;;
   esac
 }
 
 show_summary() {
-  local GLMMAYAINS_ctx=${GLMMAYAINS_VAL[CTX_SIZE]} GLMMAYAINS_note="" GLMMAYAINS_vision="yes (image encoder; ffmpeg from apt for video)" GLMMAYAINS_tuning="no" GLMMAYAINS_others
+  local GLMMAYAINS_ctx=${GLMMAYAINS_VAL[CTX_SIZE]} GLMMAYAINS_note="" GLMMAYAINS_vision="yes (image encoder; ffmpeg from apt for video)" GLMMAYAINS_tuning="no (--no-calibrate; this run only)" GLMMAYAINS_others GLMMAYAINS_gpus GLMMAYAINS_gpu_title="GPU"
   [[ $GLMMAYAINS_ctx != 786432 ]] || GLMMAYAINS_note="; not mentioned by the Maya project"
   [[ ${GLMMAYAINS_VAL[VISION]} == yes ]] || GLMMAYAINS_vision="no (text only)"
-  [[ $GLMMAYAINS_CALIBRATE != yes ]] || GLMMAYAINS_tuning="yes (Maya's --calibrate, 10 to 15 minutes; this run only)"
+  [[ $GLMMAYAINS_CALIBRATE != yes ]] || GLMMAYAINS_tuning="yes (Maya's --calibrate, 10 to 15 minutes; --no-calibrate leaves it out)"
+  # One GPU a line; the layers of the model are split across several.
+  GLMMAYAINS_gpus=$(gpu_lines | sed '2,$s/^/                         /')
+  [[ $(gpu_count) == 1 ]] || GLMMAYAINS_gpu_title="GPUs (layers split)"
   cat <<EOF
 
 Installation settings:
@@ -787,7 +935,7 @@ Installation settings:
   Service user         : ${GLMMAYAINS_VAL[USER]}
   Model                : $GLMMAYAINS_MODEL ${GLMMAYAINS_VAL[QUANT]} (download $(quant_download) GB)
   Engine               : Project Maya $GLMMAYAINS_MAYA_VERSION (compiled on this machine with CUDA 13)
-  GPU                  : $(gpu_label)
+  $(printf '%-21s' "$GLMMAYAINS_gpu_title"): $GLMMAYAINS_gpus
   Context size         : $GLMMAYAINS_ctx tokens ($(ctx_label "$GLMMAYAINS_ctx")$GLMMAYAINS_note)
   Thinking             : $(thinking_label)
   Drafting             : $(drafting_label)
@@ -853,7 +1001,7 @@ existing_dir() {  # nearest existing ancestor of $1
 }
 
 preflight() {
-  local GLMMAYAINS_d=${GLMMAYAINS_VAL[DESTDIR]} GLMMAYAINS_u=${GLMMAYAINS_VAL[USER]} GLMMAYAINS_unit="" GLMMAYAINS_home GLMMAYAINS_need GLMMAYAINS_have GLMMAYAINS_avail GLMMAYAINS_mem GLMMAYAINS_vram GLMMAYAINS_driver GLMMAYAINS_cap GLMMAYAINS_ctx_bytes GLMMAYAINS_ctx_gb GLMMAYAINS_many="" GLMMAYAINS_note=""
+  local GLMMAYAINS_d=${GLMMAYAINS_VAL[DESTDIR]} GLMMAYAINS_u=${GLMMAYAINS_VAL[USER]} GLMMAYAINS_unit="" GLMMAYAINS_home GLMMAYAINS_need GLMMAYAINS_have GLMMAYAINS_avail GLMMAYAINS_mem GLMMAYAINS_vram GLMMAYAINS_driver GLMMAYAINS_cap GLMMAYAINS_ctx_bytes GLMMAYAINS_ctx_gb GLMMAYAINS_many="" GLMMAYAINS_note="" GLMMAYAINS_which GLMMAYAINS_ngpu
   info "Checking prerequisites"
 
   # Ports.  The web port may be held by nginx only if it was ours before; the Maya port
@@ -885,18 +1033,25 @@ preflight() {
   [[ -n $GLMMAYAINS_driver ]] || die "nvidia-smi does not work; install the NVIDIA driver first (e.g. sudo ubuntu-drivers install), reboot and re-run"
   version_ge "$GLMMAYAINS_driver" "$GLMMAYAINS_NVIDIA_MIN_DRIVER" \
     || die "NVIDIA driver $GLMMAYAINS_driver is too old: the engine is compiled with CUDA 13, which needs driver $GLMMAYAINS_NVIDIA_MIN_DRIVER or later; update the driver (e.g. sudo ubuntu-drivers install), reboot and re-run"
+  # The compute capability: the lowest one of the selection decides.  GPUs too old for
+  # CUDA 13 are not among the usable ones; the check stays for what nvidia-smi says now.
   GLMMAYAINS_cap=$(gpu_compute_cap)
-  if [[ -z $GLMMAYAINS_cap ]]; then
+  GLMMAYAINS_ngpu=$(gpu_count)
+  GLMMAYAINS_which=$(gpu_cap_unknown)
+  if [[ -n $GLMMAYAINS_which ]]; then
     [[ ${GLMMAYAINS_VAL[DRAFTING]} == skip ]] || GLMMAYAINS_note="; the DFlash2 drafter needs $GLMMAYAINS_DRAFTER_MIN_COMPUTE_CAP or higher (RTX 30 series or newer)"
-    warn "nvidia-smi does not report the compute capability of GPU ${GLMMAYAINS_VAL[GPU]}; CUDA 13 needs $GLMMAYAINS_MIN_COMPUTE_CAP or higher (RTX 20 series or newer)$GLMMAYAINS_note"
-  else
+    warn "nvidia-smi does not report the compute capability of GPU $GLMMAYAINS_which; CUDA 13 needs $GLMMAYAINS_MIN_COMPUTE_CAP or higher (RTX 20 series or newer)$GLMMAYAINS_note"
+  fi
+  if [[ -n $GLMMAYAINS_cap ]]; then
+    GLMMAYAINS_which="GPU ${GLMMAYAINS_VAL[GPU]} has"
+    ((GLMMAYAINS_ngpu == 1)) || GLMMAYAINS_which="the lowest of the selected GPUs (${GLMMAYAINS_VAL[GPU]//,/, }) has"
     version_ge "$GLMMAYAINS_cap" "$GLMMAYAINS_MIN_COMPUTE_CAP" \
-      || die "GPU ${GLMMAYAINS_VAL[GPU]} has compute capability $GLMMAYAINS_cap: CUDA 13 cannot compile for less than $GLMMAYAINS_MIN_COMPUTE_CAP (an RTX 20 series GPU or newer is needed)"
+      || die "$GLMMAYAINS_which compute capability $GLMMAYAINS_cap: CUDA 13 cannot compile for less than $GLMMAYAINS_MIN_COMPUTE_CAP (GPUs of the RTX 20 series or newer are needed)"
     # Maya does not offer the drafter below this, and does not check it when --draft is given.
     [[ ${GLMMAYAINS_VAL[DRAFTING]} == skip ]] || version_ge "$GLMMAYAINS_cap" "$GLMMAYAINS_DRAFTER_MIN_COMPUTE_CAP" \
-      || die "GPU ${GLMMAYAINS_VAL[GPU]} has compute capability $GLMMAYAINS_cap: the DFlash2 drafter (--drafting ${GLMMAYAINS_VAL[DRAFTING]}) needs $GLMMAYAINS_DRAFTER_MIN_COMPUTE_CAP or higher (an RTX 30 series GPU or newer); use --drafting skip"
+      || die "$GLMMAYAINS_which compute capability $GLMMAYAINS_cap: the DFlash2 drafter (--drafting ${GLMMAYAINS_VAL[DRAFTING]}) needs $GLMMAYAINS_DRAFTER_MIN_COMPUTE_CAP or higher on every GPU (RTX 30 series or newer); use --drafting skip, or select other GPUs with --gpu"
   fi
-  info "NVIDIA driver $GLMMAYAINS_driver, GPU $(gpu_label)${GLMMAYAINS_cap:+, compute capability $GLMMAYAINS_cap}"
+  info "NVIDIA driver $GLMMAYAINS_driver, $(gpu_label)${GLMMAYAINS_cap:+, compute capability $GLMMAYAINS_cap$( ((GLMMAYAINS_ngpu == 1)) || echo " or higher")}"
 
   # Disk space: model files and the rest, minus what destdir already holds.
   GLMMAYAINS_need=$(($(quant_field 3) * 100 * 1000 * 1000 + GLMMAYAINS_EXTRA_DISK))
@@ -908,18 +1063,20 @@ preflight() {
     warn_continue "not enough free disk space in $(existing_dir "$GLMMAYAINS_d"): $(human "$GLMMAYAINS_avail") available, about $(human "$GLMMAYAINS_need") more needed for ${GLMMAYAINS_VAL[QUANT]}"
   fi
 
-  # Memory (MiB): RAM, and RAM plus the memory of the selected GPU against what holds the
+  # Memory (MiB): RAM, and RAM plus the memory of the selected GPUs against what holds the
   # whole model and the context, which the engine keeps in RAM for each conversation.
   GLMMAYAINS_mem=$(($(awk '/^MemTotal:/ {print $2}' /proc/meminfo) / 1024))
-  GLMMAYAINS_vram=$(gpu_selected "$(gpu_candidates)" | cut -f3)
+  GLMMAYAINS_vram=$(gpu_selected "$(gpu_candidates)" | awk -F '\t' '{s += $3} END {print s + 0}')
   [[ $GLMMAYAINS_vram =~ ^[0-9]+$ ]] || GLMMAYAINS_vram=0
   GLMMAYAINS_ctx_bytes=$((GLMMAYAINS_VAL[CTX_SIZE] * GLMMAYAINS_CTX_BYTES * GLMMAYAINS_VAL[PARALLEL]))
   GLMMAYAINS_ctx_gb="$((GLMMAYAINS_ctx_bytes / 1000000000)).$((GLMMAYAINS_ctx_bytes / 100000000 % 10))"
   ((GLMMAYAINS_VAL[PARALLEL] == 1)) || GLMMAYAINS_many=" for ${GLMMAYAINS_VAL[PARALLEL]} conversations"
+  GLMMAYAINS_note=""
+  ((GLMMAYAINS_ngpu == 1)) || GLMMAYAINS_note=" on $GLMMAYAINS_ngpu GPUs"
   if ((GLMMAYAINS_mem < GLMMAYAINS_MIN_RAM_GB * 1024)); then
     warn_continue "this machine has $((GLMMAYAINS_mem / 1024)) GB of RAM; Maya names $GLMMAYAINS_MIN_RAM_GB GB as the minimum"
   elif ((GLMMAYAINS_mem + GLMMAYAINS_vram < $(quant_field 4) * 1024 + GLMMAYAINS_ctx_bytes / 1048576)); then
-    warn "this machine has $((GLMMAYAINS_mem / 1024)) GB of RAM and $((GLMMAYAINS_vram / 1024)) GB of GPU memory; ${GLMMAYAINS_VAL[QUANT]} is held whole from about $(quant_field 4) GB, and a context of $(ctx_label "${GLMMAYAINS_VAL[CTX_SIZE]}") takes about $GLMMAYAINS_ctx_gb GB of RAM more$GLMMAYAINS_many. Maya will keep as many experts as fit and read the rest from the SSD, which is much slower."
+    warn "this machine has $((GLMMAYAINS_mem / 1024)) GB of RAM and $((GLMMAYAINS_vram / 1024)) GB of GPU memory$GLMMAYAINS_note; ${GLMMAYAINS_VAL[QUANT]} is held whole from about $(quant_field 4) GB, and a context of $(ctx_label "${GLMMAYAINS_VAL[CTX_SIZE]}") takes about $GLMMAYAINS_ctx_gb GB of RAM more$GLMMAYAINS_many. Maya will keep as many experts as fit and read the rest from the SSD, which is much slower."
   fi
 }
 
@@ -989,7 +1146,7 @@ maya_tree() { echo "${GLMMAYAINS_VAL[DESTDIR]}/project-maya"; }
 maya_config() { echo "$(maya_tree)/$(maya_name "${1:-}").json"; }
 maya_log() { echo "$(maya_tree)/$(maya_name "${1:-}").log"; }
 
-# Maya's setup and the engine need the GPU and the RAM, so the service is stopped first.
+# Maya's setup and the engine need the GPUs and the RAM, so the service is stopped first.
 stop_service() {
   service_exists "$GLMMAYAINS_UNIT" || return 0
   # Always: a unit waiting for its automatic restart is neither active nor failed.
@@ -1028,22 +1185,27 @@ disable_exclusive_units() {
   done
 }
 
-# Maya's speed calibration (--drafting measure) and its tuning (--calibrate) need the GPU to
-# themselves: with more than 1 GiB of its memory in use (a desktop session is enough) Maya
-# skips them with a warning and still ends without an error.  Checked after the services
-# were stopped and before the hours of Maya's setup.
+# Maya's speed calibration (--drafting measure) and its tuning (--calibrate) need the GPUs to
+# themselves: when one of them has more memory in use than a display takes, Maya skips them
+# with a warning and still ends without an error (up to that much it measures all the same,
+# and says so).  Checked after the services were stopped and before the hours of Maya's
+# setup.  A measurement that is skipped stops the installer after Maya's setup, so that is
+# asked about here; a tuning that is skipped only leaves the engine with its own settings.
 gpu_busy_check() {
-  local GLMMAYAINS_used GLMMAYAINS_what="" GLMMAYAINS_then=""
+  local GLMMAYAINS_pci GLMMAYAINS_used GLMMAYAINS_busy="" GLMMAYAINS_what="its speed calibration (--drafting measure)"
+  [[ ${GLMMAYAINS_VAL[DRAFTING]} == measure || $GLMMAYAINS_CALIBRATE == yes ]] || return 0
+  [[ $GLMMAYAINS_CALIBRATE != yes ]] || GLMMAYAINS_what+=" and its tuning (--calibrate)"
+  while IFS=$'\t' read -r _ GLMMAYAINS_pci _ GLMMAYAINS_used _; do
+    [[ $GLMMAYAINS_used =~ ^[0-9]+$ ]] || continue
+    ((GLMMAYAINS_used > GLMMAYAINS_GPU_BUSY_MIB)) || continue
+    GLMMAYAINS_busy+="${GLMMAYAINS_busy:+, }GPU $GLMMAYAINS_pci has $GLMMAYAINS_used MiB"
+  done <<<"$(gpu_selected "$(gpu_candidates)")"
+  [[ -n $GLMMAYAINS_busy ]] || return 0
   if [[ ${GLMMAYAINS_VAL[DRAFTING]} == measure ]]; then
-    GLMMAYAINS_what="its speed calibration (--drafting measure)"
-    GLMMAYAINS_then="; the installer then stops after Maya's setup, because the drafter was not measured"
+    warn_continue "GPU memory is in use: $GLMMAYAINS_busy (a desktop session or another program?). Maya skips $GLMMAYAINS_what when a GPU has more than $GLMMAYAINS_GPU_BUSY_MIB MiB in use; the installer then stops after Maya's setup, because the drafter was not measured. Free the GPU, or re-run with --drafting on or skip."
+  else
+    warn "GPU memory is in use: $GLMMAYAINS_busy (a desktop session or another program?). Maya skips its tuning (--calibrate) when a GPU has more than $GLMMAYAINS_GPU_BUSY_MIB MiB in use, and the engine then keeps its own settings. To tune later, free the GPU and re-run the installer; --no-calibrate leaves the tuning out."
   fi
-  [[ $GLMMAYAINS_CALIBRATE != yes ]] || GLMMAYAINS_what+="${GLMMAYAINS_what:+ and }its tuning (--calibrate)"
-  [[ -n $GLMMAYAINS_what ]] || return 0
-  GLMMAYAINS_used=$(gpu_selected "$(gpu_candidates)" | cut -f4)
-  [[ $GLMMAYAINS_used =~ ^[0-9]+$ ]] || return 0
-  ((GLMMAYAINS_used > GLMMAYAINS_GPU_BUSY_MIB)) || return 0
-  warn_continue "GPU ${GLMMAYAINS_VAL[GPU]} has $GLMMAYAINS_used MiB of its memory in use (a desktop session or another program?). Maya skips $GLMMAYAINS_what when more than $GLMMAYAINS_GPU_BUSY_MIB MiB is in use$GLMMAYAINS_then. Free the GPU, or re-run without these options."
 }
 
 wait_port_free() {  # wait_port_free PORT SECONDS
@@ -1129,14 +1291,20 @@ write_key_files() {
 # of the quantization (maya-<name>.json).  Every option below is needed:
 #   --setup           without it a re-run with a configuration starts the server instead
 #   --port            without it the setup writes port 8080 into the configuration
+#   --gpu / --gpus    without them the setup makes its own choice of GPUs
 #   --draft           without it --yes takes the answer of the setup before
 #   --drafting        with the drafter: without it the speed calibration runs (--yes measures)
+#   --no-speed-calibration
+#                     without the drafter: without it the setup may measure how many tokens
+#                     the MTP block drafts at a time (the model loaded three times)
 #   --download-model  without it nothing is downloaded and the setup still exits with 0
 # Maya checks neither --context (any number is passed on) nor, when --draft is given, the
-# GPU for the drafter: validate and preflight are the only checks of both.
+# GPUs for the drafter: validate and preflight are the only checks of both.  For one GPU its
+# setup works out whether the quantization can start on it and stops before the download
+# when it cannot (--force-fit, which is not passed, would go on).
 # The exit code is not trusted: Maya's setup also ends with 0 when it has done nothing, only
 # warns when the image encoder does not build, and skips its speed calibration and its
-# tuning when the GPU is in use.  What the service needs is therefore checked afterwards.
+# tuning when a GPU is in use.  What the service needs is therefore checked afterwards.
 # The API key is not passed: the service reads MAYA_API_KEY from maya.env.
 # shellcheck disable=SC2016
 setup_maya() {
@@ -1145,24 +1313,29 @@ setup_maya() {
   GLMMAYAINS_cfg=$(maya_config)
   GLMMAYAINS_log="$GLMMAYAINS_tree/maya-setup.log"
   GLMMAYAINS_cal="$GLMMAYAINS_d/.config/project-maya/calibration.json"
-  GLMMAYAINS_gpu=$(gpu_index)
+  GLMMAYAINS_gpu=$(gpu_indexes)
   wait_port_free "${GLMMAYAINS_VAL[MAYA_PORT]}" 60 || die "TCP port ${GLMMAYAINS_VAL[MAYA_PORT]} is still in use: $(ss -Hltnp "sport = :${GLMMAYAINS_VAL[MAYA_PORT]}" | head -n1)"
-  GLMMAYAINS_args=(--setup --yes --plain --no-start --download-model
-    --model "$(quant_field 1)"
-    --gpu "$GLMMAYAINS_gpu" --context "${GLMMAYAINS_VAL[CTX_SIZE]}" --port "${GLMMAYAINS_VAL[MAYA_PORT]}"
+  GLMMAYAINS_args=(--setup --yes --plain --no-start --download-model --model "$(quant_field 1)")
+  # One GPU, or the layers of the model split across several (nvidia-smi's numbers).
+  if [[ $GLMMAYAINS_gpu == *,* ]]; then
+    GLMMAYAINS_args+=(--gpus "$GLMMAYAINS_gpu")
+  else
+    GLMMAYAINS_args+=(--gpu "$GLMMAYAINS_gpu")
+  fi
+  GLMMAYAINS_args+=(--context "${GLMMAYAINS_VAL[CTX_SIZE]}" --port "${GLMMAYAINS_VAL[MAYA_PORT]}"
     --models-dir "$GLMMAYAINS_d/models" --parallel "${GLMMAYAINS_VAL[PARALLEL]}")
-  # skip: the model's own MTP block, which does not draft on one GPU.
+  # skip: the model's own MTP block, which drafts on two GPUs or more and not on one.
   case ${GLMMAYAINS_VAL[DRAFTING]} in
     measure) GLMMAYAINS_args+=(--draft dflash2 --drafting measure) ;;
     on) GLMMAYAINS_args+=(--draft dflash2 --drafting on) ;;
-    *) GLMMAYAINS_args+=(--draft mtp) ;;
+    *) GLMMAYAINS_args+=(--draft mtp --no-speed-calibration) ;;
   esac
   [[ ${GLMMAYAINS_VAL[VISION]} == yes ]] || GLMMAYAINS_args+=(--no-vision)
   [[ $GLMMAYAINS_CALIBRATE != yes ]] || GLMMAYAINS_args+=(--calibrate)
   GLMMAYAINS_args+=(--env MAYA_GLM_SLOT_KEEP=1)
   GLMMAYAINS_start=$(date +%s)
   info "Running maya.sh ${GLMMAYAINS_args[*]}"
-  info "This compiles the engine (10 to 30 minutes at the first installation) and downloads the model ($(quant_download) GB for ${GLMMAYAINS_VAL[QUANT]}); it can take hours. Log: $GLMMAYAINS_log"
+  info "This compiles the engine (minutes to half an hour at the first installation) and downloads the model ($(quant_download) GB for ${GLMMAYAINS_VAL[QUANT]}); it can take hours. Log: $GLMMAYAINS_log"
   # The log is written by the service user (tee), never by root inside a folder of that user.
   # ulimit: --drafting measure and --calibrate start the engine here, outside the unit and
   # its LimitMEMLOCK=infinity, and the engine pins its memory.
@@ -1176,6 +1349,10 @@ setup_maya() {
   [[ $GLMMAYAINS_got == "$(quant_field 2)" ]] \
     || die "$GLMMAYAINS_cfg is for the quantization '${GLMMAYAINS_got:-unknown}', not '$(quant_field 2)': Maya's setup did not finish (see $GLMMAYAINS_log)"
   [[ -x $GLMMAYAINS_tree/build/maya ]] || die "Maya's setup did not build $GLMMAYAINS_tree/build/maya (see $GLMMAYAINS_log)"
+  # The GPUs the service will run on are the ones selected ("gpu": nvidia-smi's numbers).
+  GLMMAYAINS_got=$(json_get "$GLMMAYAINS_cfg" gpu | tr -d '[] ')
+  [[ $GLMMAYAINS_got == "$GLMMAYAINS_gpu" ]] \
+    || die "$GLMMAYAINS_cfg runs on the GPUs '${GLMMAYAINS_got:-unknown}' (nvidia-smi's numbers), not on the selected '$GLMMAYAINS_gpu' (see $GLMMAYAINS_log)"
   # The pack is where the configuration says: Maya names it pack/, or pack-<name>/ when
   # pack/ belongs to other files of the same folder.
   GLMMAYAINS_pack=$(config_arg "$GLMMAYAINS_cfg" --glm-pack)
@@ -1189,12 +1366,12 @@ setup_maya() {
   fi
   if [[ ${GLMMAYAINS_VAL[DRAFTING]} == measure ]]; then
     # Maya writes the result only when it has measured ("kept": dflash2 or mtp); nothing
-    # when the GPU was in use, "failed" when the measurement broke off.  In both cases the
+    # when a GPU was in use, "failed" when the measurement broke off.  In both cases the
     # configuration still drafts with DFlash2, and a start under systemd never measures.
     GLMMAYAINS_kept=$(json_get "$GLMMAYAINS_cfg" installer speed_calibration kept)
     GLMMAYAINS_failed=$(json_get "$GLMMAYAINS_cfg" installer speed_calibration failed)
     [[ -n $GLMMAYAINS_kept && -z $GLMMAYAINS_failed ]] \
-      || die "Maya did not measure the DFlash2 drafter (${GLMMAYAINS_failed:-its speed calibration did not run; see the warning in $GLMMAYAINS_log}): the configuration uses the drafter unmeasured. Re-run with --drafting measure when the GPU is free, with --drafting on to use the drafter as it is, or with --drafting skip to leave it out"
+      || die "Maya did not measure the DFlash2 drafter (${GLMMAYAINS_failed:-its speed calibration did not run; see the warning in $GLMMAYAINS_log}): the configuration uses the drafter unmeasured. Re-run with --drafting measure when the GPUs are free, with --drafting on to use the drafter as it is, or with --drafting skip to leave it out"
     if [[ $GLMMAYAINS_kept == dflash2 ]]; then
       info "Speed calibration: the DFlash2 drafter is faster on this machine and is used"
     else
@@ -1204,7 +1381,7 @@ setup_maya() {
   if [[ $GLMMAYAINS_CALIBRATE == yes ]]; then
     # Maya's tuning never fails its setup; its result is kept in this file.
     [[ -f $GLMMAYAINS_cal && $(stat -c %Y "$GLMMAYAINS_cal") -ge $GLMMAYAINS_start ]] \
-      || warn "Maya's tuning (--calibrate) did not finish (see $GLMMAYAINS_log): the engine keeps its own settings. Re-run with --calibrate when the GPU is free."
+      || warn "Maya's tuning (--calibrate) did not finish (see $GLMMAYAINS_log): the engine keeps its own settings. To tune, re-run the installer when the GPUs are free."
   fi
 }
 
@@ -1239,7 +1416,8 @@ print("key-removed" if had_key else "ok")
 # Each quantization has a configuration of its own, so a change of quantization leaves the
 # old one beside the new one.  The configurations of the other quantizations are removed
 # with what belongs to them (the settings before a change made in the web page, the settings
-# saved there, the start script), each by its name; their logs stay.
+# saved there, the start script, and the copies Maya's setup keeps of a configuration it
+# changed, maya-<name>.json.bak-<date>), each by its name; their logs stay.
 remove_other_configs() {
   local GLMMAYAINS_tree GLMMAYAINS_q GLMMAYAINS_n GLMMAYAINS_f GLMMAYAINS_found=()
   GLMMAYAINS_tree=$(maya_tree)
@@ -1248,6 +1426,9 @@ remove_other_configs() {
     GLMMAYAINS_n=$(maya_name "$GLMMAYAINS_q")
     for GLMMAYAINS_f in "$GLMMAYAINS_n.json" "$GLMMAYAINS_n.json.prev" "$GLMMAYAINS_n.shared-settings.json" "run-$GLMMAYAINS_n.sh"; do
       [[ ! -e $GLMMAYAINS_tree/$GLMMAYAINS_f && ! -L $GLMMAYAINS_tree/$GLMMAYAINS_f ]] || GLMMAYAINS_found+=("$GLMMAYAINS_tree/$GLMMAYAINS_f")
+    done
+    for GLMMAYAINS_f in "$GLMMAYAINS_tree/$GLMMAYAINS_n.json.bak-"*; do
+      [[ ! -e $GLMMAYAINS_f && ! -L $GLMMAYAINS_f ]] || GLMMAYAINS_found+=("$GLMMAYAINS_f")
     done
   done
   ((${#GLMMAYAINS_found[@]} > 0)) || return 0
@@ -1264,7 +1445,7 @@ write_unit() {
   done
   info "Writing the systemd unit"
   # KillMode=mixed: only maya.py gets SIGTERM; it stops its server and its engine in turn
-  # (up to about 150 s; the engine saves its conversations and frees the GPU).
+  # (up to about 150 s; the engine saves its conversations and frees the GPUs).
   # After= the plamo-3-translate services: Maya pins nearly all RAM that is free at its
   # start, so they come first.  The llama unit of plamo-3-translate stays "activating" until
   # its model is loaded, and a start of this unit waits for that.  Conflicts= deepseek-maya
@@ -1449,13 +1630,13 @@ EOF
     nginx_location "$GLMMAYAINS_p" "$GLMMAYAINS_web_mode"
   done
   printf '\n    # Read by the web page (GET); changing them (POST) is a management request.\n'
-  for GLMMAYAINS_p in /settings /mcp /api/context /api/thinking-budget /api/turbo /api/savings /api/update; do
+  for GLMMAYAINS_p in /settings /mcp /api/context /api/thinking-budget /api/turbo /api/savings /api/usage /api/update; do
     nginx_location "$GLMMAYAINS_p" "$GLMMAYAINS_get_mode"
   done
   printf '\n    # Used by the web page and by agents.\n'
   nginx_location /v1/chat/completions "$GLMMAYAINS_chat_mode"
   printf '\n    # Used by agents.\n'
-  for GLMMAYAINS_p in /v1/messages /v1/responses /v1/models /models /props /tokenize /detokenize; do
+  for GLMMAYAINS_p in /v1/messages /v1/responses /v1/models /models /props /tokenize /detokenize /apply-template; do
     nginx_location "$GLMMAYAINS_p" "$GLMMAYAINS_agent_mode"
   done
   nginx_location /v1/responses/ "$GLMMAYAINS_agent_mode" prefix
@@ -1675,7 +1856,7 @@ effort_level() {
   case ${1,,} in
     medium) echo high ;;
     xhigh|maximum|auto|default) echo max ;;
-    off|minimal|disabled|false) echo none ;;
+    off|minimal|disabled|false|no_think) echo none ;;
     *) echo "${1,,}" ;;
   esac
 }
@@ -1763,8 +1944,10 @@ cleanup_old_models() {
 }
 
 finish() {
-  local GLMMAYAINS_ip GLMMAYAINS_host GLMMAYAINS_drafting="none"
+  local GLMMAYAINS_ip GLMMAYAINS_host GLMMAYAINS_drafting="none (one GPU answers without drafting)"
   # What the configuration says now: --drafting measure keeps the drafter only if it is faster.
+  # Without the drafter the model's own MTP block drafts, on two GPUs or more.
+  [[ $(gpu_count) == 1 ]] || GLMMAYAINS_drafting="the model's own MTP block"
   [[ -z $(config_arg "$(maya_config)" --dflash) ]] || GLMMAYAINS_drafting="DFlash2 drafter (license: $GLMMAYAINS_DRAFTER_LICENSE)"
   GLMMAYAINS_ip=$(listen_addresses | sed -n '1p')
   [[ -n $GLMMAYAINS_ip ]] || GLMMAYAINS_ip=$(hostname -I 2>/dev/null | awk '{print $1}')
@@ -1777,6 +1960,7 @@ $GLMMAYAINS_MODEL (${GLMMAYAINS_VAL[QUANT]}) with Project Maya $GLMMAYAINS_MAYA_
   OpenAI API      : http://$GLMMAYAINS_host/v1     (/v1/chat/completions, /v1/responses, /v1/models)
   Anthropic API   : http://$GLMMAYAINS_host        (/v1/messages)
   Model name      : ${GLMMAYAINS_MODEL_ID:-see /v1/models}
+  GPUs            : $(gpu_label)
   Context         : ${GLMMAYAINS_N_CTX:-${GLMMAYAINS_VAL[CTX_SIZE]}} tokens
   Thinking        : $(thinking_label) (when a request names no level)
   Drafting        : $GLMMAYAINS_drafting

@@ -2,9 +2,9 @@
 
 GLM-5.3-Flash installer script for Ubuntu 26.04 LTS Resolute Raccoon (Server or Desktop), using the [Project Maya](https://github.com/mw00/project-maya) inference engine
 
-The installer sets up Project Maya v1.1.63 and GLM-5.3-Flash as a systemd service behind nginx, for web browsers (PC and smartphone) and coding agents on an intranet. Compiling the engine, downloading the model and writing the engine configuration are left to Maya's own setup (`maya.sh`); this installer adds the CUDA toolkit and the other apt packages, the service user, the systemd unit, the nginx site, ufw rules, the selection of GPUs and network interfaces, and an uninstaller.
+The installer sets up Project Maya v1.2.48 and GLM-5.3-Flash as a systemd service behind nginx, for web browsers (PC and smartphone) and coding agents on an intranet. Compiling the engine, downloading the model and writing the engine configuration are left to Maya's own setup (`maya.sh`); this installer adds the CUDA toolkit and the other apt packages, the service user, the systemd unit, the nginx site, ufw rules, the selection of GPUs and network interfaces, and an uninstaller.
 
-> **Status**: the installer `install-glm-maya.sh` is written, but it **has never been run on real hardware**: the development machine has no supported GPU. Its settings, the files it generates, its calls of Maya's setup and its nginx site were tested there with stand-ins; everything that needs root or a GPU was not. What this README says about Maya comes from reading the documentation and the source of Maya v1.1.63; see [Verification](#verification).
+> **Status**: the installer `install-glm-maya.sh` is written, but it **has never been run on real hardware**: the development machine has no supported GPU. Its settings, the files it generates, its calls of Maya's setup and its nginx site were tested there with stand-ins; everything that needs root or a GPU was not. What this README says about Maya comes from reading the documentation and the source of Maya v1.2.48; see [Verification](#verification).
 
 ## Prerequisites
 
@@ -13,7 +13,7 @@ The installer sets up Project Maya v1.1.63 and GLM-5.3-Flash as a systemd servic
 - A CPU with AVX2
 - Root privileges (`sudo`)
 - Internet access to GitHub (Maya, llama.cpp source), Hugging Face (models), PyPI (Maya's Python packages) and the Ubuntu apt repositories
-- An NVIDIA GPU of the RTX 20 series or newer (compute capability 7.5 or higher). Maya has no CPU-only engine. 12 GB of GPU memory or more is recommended. AMD GPUs and Intel Arc are not supported by this installer.
+- One or more NVIDIA GPUs of the RTX 20 series or newer (compute capability 7.5 or higher). Maya has no CPU-only engine. 12 GB of GPU memory or more is recommended. Several GPUs are used together (see GPU selection under [Options](#options)). AMD GPUs and Intel Arc are not supported by this installer.
 - **NVIDIA driver 580 or later, installed in advance**. The installer never installs GPU drivers. Install the driver and reboot (e.g. `sudo ubuntu-drivers install`), so that `nvidia-smi` works. The installer stops with an older driver, because the engine is compiled with CUDA 13.
 - A fast NVMe SSD with room for the selected quantization, and enough memory for it (see [Quantization](#quantization)); the installer checks both and warns if they look insufficient. What the GPU memory and the RAM do not hold is read from the disk while the model answers, so a hard disk is not suitable.
 
@@ -42,8 +42,8 @@ Asked interactively when not given:
 |---|---|---|
 | `--destdir DIR` | `GLMMAYA_DESTDIR` | `/opt/glm-maya` |
 | `--user NAME` | `GLMMAYA_USER` | `glmmaya` |
-| `--quant Maya-XS\|Maya-S24\|Maya-S\|Maya-M\|Maya-L` | `GLMMAYA_QUANT` | `Maya-S` |
-| `--gpu PCI` | `GLMMAYA_GPU` | chosen as described below (asked when two or more GPUs are usable) |
+| `--quant Maya-XS\|Maya-S24\|Maya-S\|Maya-M\|Maya-M-Derisked\|Maya-L` | `GLMMAYA_QUANT` | `Maya-S` |
+| `--gpu PCI[,PCI...]\|auto\|all` | `GLMMAYA_GPU` | `auto`: every usable GPU, as described below (asked when two or more GPUs are usable) |
 | `--ctx-size 262144\|524288\|786432\|1048576` | `GLMMAYA_CTX_SIZE` | `524288` |
 | `--thinking none\|low\|high\|max` | `GLMMAYA_THINKING` | `max` |
 | `--drafting skip\|measure\|on` | `GLMMAYA_DRAFTING` | `skip` |
@@ -59,7 +59,7 @@ Never asked (option or environment variable only):
 |---|---|---|
 | `--parallel N` | `GLMMAYA_PARALLEL` | `1` (1 to 8) |
 | `--vision` / `--no-vision` | `GLMMAYA_VISION` (`yes`/`no`) | `yes` |
-| `--calibrate` / `--no-calibrate` | `GLMMAYA_CALIBRATE` (`yes`/`no`) | `no`; for this run only, not saved |
+| `--calibrate` / `--no-calibrate` | `GLMMAYA_CALIBRATE` (`yes`/`no`) | `yes`; for this run only, not saved |
 | `--maya-port PORT` | `GLMMAYA_MAYA_PORT` | `48081` |
 
 Actions:
@@ -70,7 +70,16 @@ Actions:
 | `--uninstall` | uninstall |
 | `--help` | show the help |
 
-GPU selection: the installer runs the model on one GPU. It lists the NVIDIA GPUs that answer to `nvidia-smi`, with their PCI addresses, total memory and memory in use, and asks which one to use when there are two or more. `--gpu` takes a PCI address as shown by `lspci -D` (e.g. `0000:03:00.0`). The default is the GPU with the largest memory, then the most free memory, then the lowest PCI address. So when another service (e.g. the llama-server of plamo-3-translate-installer-for-resolute) already uses one of two identical GPUs, the free one is the default. The PCI address is converted to the `nvidia-smi` number Maya takes at installation. Maya itself can split the model across several GPUs, but this installer does not offer that yet.
+GPU selection: the model runs on one GPU, or on several, across which Maya splits the layers of the model. Each GPU then keeps the experts of its own layers, so together they hold more of the model, and the model's own draft block is used (see Drafting below).
+
+- Usable are the NVIDIA GPUs that answer to `nvidia-smi` and that CUDA 13 can compile for (compute capability 7.5 or higher: the RTX 20 series or newer). They may be of different generations: Maya compiles its engine for the compute capabilities of the selected GPUs.
+- By default the installer uses all of them. Only a GPU with less than a quarter of the memory of the largest one is left out of the default (Maya's own setup leaves such a card out too: it gets whole layers like the others and runs out of memory), and with more than 16 usable GPUs all but the 16 largest (Maya's limit).
+- When two or more GPUs are usable, the installer lists all of them with numbers, their PCI addresses, total memory, memory in use and compute capability, and asks which ones to use: numbers such as `1,2`, or `all`. The default answer is the default selection, e.g. `1,2,4` when the third of four is a small card. Any of the listed GPUs can be selected, alone or together. NVIDIA GPUs that are too old are named below the list without a number.
+- `--gpu` takes PCI addresses as shown by `lspci -D`, separated by commas (e.g. `0000:03:00.0,0000:04:00.0`), `auto` for the default selection, or `all` for every usable GPU, the small ones included.
+- The default does not look at whether a GPU is already in use. To keep a GPU for something else (e.g. the llama-server of plamo-3-translate-installer-for-resolute, or the display), name the others with `--gpu`, or leave it out when asked.
+- The selection is saved like the other settings, so a re-run keeps it, also after a GPU was added; `--gpu auto` selects again.
+- The PCI addresses are converted to the `nvidia-smi` numbers Maya takes (`--gpu N` for one GPU, `--gpus N,M,...` for several, the GPU with the most memory first as in Maya's own order) at installation. Re-run the installer after GPUs were added, removed or moved to other slots.
+- For one GPU, Maya's setup estimates before the download whether the selected quantization can start on it and stops when it cannot; the installer then stops too, and Maya's message says what is short. Maya's `--force-fit`, which goes on regardless, is not used. With two GPUs or more Maya makes no such estimate.
 
 Context size: the maximum context length in tokens, one of four choices.
 
@@ -100,22 +109,27 @@ Drafting: a drafter proposes several tokens ahead and the model checks them, so 
 
 | `--drafting` | |
 |---|---|
-| `skip` | (default) Nothing is downloaded and nothing is measured. Maya is set to the model's own MTP block, which drafts only when the model is split over two or more GPUs; on the one GPU this installer uses, the model answers without drafting. |
-| `measure` | Maya downloads the DFlash2 drafter (0.7 GB) and its speed calibration measures it during the installation (5 to 20 minutes, the model is loaded twice); the drafter is kept only if answers are more than 5% faster with it. |
+| `skip` | (default) The DFlash2 drafter is not downloaded and nothing is measured. Maya is set to the model's own MTP block, which drafts when the model is split across two or more GPUs; on one GPU the model answers without drafting. |
+| `measure` | Maya downloads the DFlash2 drafter (0.7 GB) and its speed calibration measures it during the installation, against the MTP block or, on one GPU, against no drafting (5 to 20 minutes, the model is loaded twice); the drafter is kept only if answers are more than 5% faster with it. |
 | `on` | Maya downloads the DFlash2 drafter and uses it without measuring. |
 
 - **The DFlash2 drafter ([Anbeeld/GLM-5.3-Flash-DFlash2-GGUF](https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF)) is licensed under CC BY-NC-ND 4.0: non-commercial use only.** It is downloaded only with `measure` or `on`; the installer shows the license where it asks and in the summary.
-- It needs a GPU with compute capability 8.0 or higher (RTX 30 series or newer); with `measure` or `on` on an older GPU the installer stops. Maya does not offer it on older GPUs, where it measured slower.
+- It needs compute capability 8.0 or higher (RTX 30 series or newer) on every selected GPU; with `measure` or `on` and an older GPU in the selection the installer stops. Maya does not offer it on older GPUs, where it measured slower.
 - It works for one request at a time: `measure` and `on` cannot be combined with `--parallel` above 1 (the installer stops).
 - Whether it is faster depends on the machine. Where most of the model is read from RAM, checking the drafts can cost more than they save. A typical use is to install with `skip` first and to re-run with `--drafting measure` later.
-- `measure` needs the selected GPU to itself: when more than 1 GiB of its memory is in use (a desktop session on that GPU is enough), Maya does not measure, leaves the drafter switched on and still ends without an error. The same happens when the measurement breaks off. The installer therefore looks at the GPU before Maya's setup (it warns and asks whether to continue), and after it at what Maya recorded: without a result it stops and asks for a re-run with `measure` when the GPU is free, with `on`, or with `skip`.
+- `measure` needs the selected GPUs to themselves: when one of them has more than 1.5 GiB of its memory in use (more than a display takes, by Maya's reckoning) or holds another model of Maya, Maya does not measure, leaves the drafter switched on and still ends without an error. The same happens when the measurement breaks off. The installer therefore looks at the GPUs before Maya's setup (it warns and asks whether to continue), and after it at what Maya recorded: without a result it stops and asks for a re-run with `measure` when the GPUs are free, with `on`, or with `skip`.
 - `--drafting` is remembered like the other settings, so a later re-run without the option measures again after `measure`.
 
 Parallel requests: `--parallel N` lets Maya answer up to N requests at once. Each conversation keeps a context of its own: the RAM in the table above times N, and for each extra conversation GPU memory for its window and its states, which is taken from the experts.
 
-Pictures and video: GLM-5.3-Flash also reads pictures, video and files. With `--vision` (default), Maya compiles a second program, the image encoder (`maya-vision`; 10 to 20 minutes at the first installation), and downloads its files (1.14 GB), so that pictures can be attached in the chat and sent through the APIs. The encoder runs only while a request's pictures are read, in GPU memory the model lends it for that time. The installer also installs `ffmpeg` from apt, which Maya needs to read video (4 frames a second, up to one minute). `--no-vision` leaves all of it out: no image encoder, no download, no `ffmpeg`.
+Pictures and video: GLM-5.3-Flash also reads pictures, video and files. With `--vision` (default), Maya compiles a second program, the image encoder (`maya-vision`; 1 to 10 minutes at the first installation), and downloads its files (1.14 GB), so that pictures can be attached in the chat and sent through the APIs. The encoder runs only while a request's pictures are read, in GPU memory the model lends it for that time. The installer also installs `ffmpeg` from apt, which Maya needs to read video (4 frames a second, up to one minute). `--no-vision` leaves all of it out: no image encoder, no download, no `ffmpeg`.
 
-Tuning: with `--calibrate`, Maya's setup tunes the engine for the machine after the model is set up: it measures the real output speed with several splits of the work between the CPU and the GPU's PCIe link and with different numbers of CPU threads (10 to 15 minutes, most of it loading the model). It is off by default and is not remembered by the installer: run the installer once without it, check that the service works, and re-run it with `--calibrate` if wanted. Maya keeps the result (in the engine configuration and in `<destdir>/.config/project-maya/calibration.json`) and applies it again in later runs, but only for the same GPU, CPU, amount of RAM and quantization, the same `--vision` setting and the same use of the drafter (a result for another context size is taken when there is none for the selected one). After a change of one of these, tune again. Like `--drafting measure`, the tuning needs the selected GPU to itself (no more than 1 GiB of its memory in use): otherwise Maya only warns and tunes nothing. The installer checks the GPU before Maya's setup and warns after it when Maya did not write a result.
+Tuning: Maya's setup tunes the engine for the machine after the model is set up (Maya's `--calibrate`): it measures the real output speed with several splits of the work between the CPU and the GPUs' PCIe links and with different numbers of CPU threads (10 to 15 minutes, most of it loading the model).
+
+- It is on by default and is done in every run of the installer. `--no-calibrate` leaves it out of that run; the option is not remembered, so the next run tunes again.
+- Maya keeps the result (in the engine configuration and in `<destdir>/.config/project-maya/calibration.json`) and applies it in runs without the tuning, but only for the same GPUs, CPU, amount of RAM and quantization, the same `--vision` setting and the same use of the drafter (a result for another context size is taken when there is none for the selected one).
+- Like `--drafting measure`, the tuning needs the selected GPUs to themselves (no more than 1.5 GiB of memory in use on each, and no other model of Maya on them): otherwise Maya only warns and tunes nothing, and the engine works with its own settings. The installer says so before Maya's setup when it finds such a GPU, and warns after it when Maya wrote no result. Neither stops the installation; to tune later, re-run the installer when the GPUs are free.
+- When the NVIDIA driver or the slots of the GPUs change later, Maya leaves the tuned settings out at the next start of the service. Re-run the installer to tune again.
 
 Network interfaces: when two or more network interfaces have global addresses (container/VM bridges such as `docker0`, `virbr0` and `lxdbr0` are ignored), the installer asks on which of them the web server accepts connections from other hosts (`all` or numbers). With selected interfaces, nginx listens on their current addresses plus `127.0.0.1` (and `::1`), and the ufw rules are limited to them (`ufw allow in on IF to any port PORT proto tcp`). The interface names are saved and the addresses are looked up at installation, so re-run the installer if an address changes. ufw rules added by an earlier run that are no longer wanted are removed.
 
@@ -134,6 +148,7 @@ API key: see [API key](#api-key).
     build-vision/bin/maya-vision            the compiled image encoder (with --vision)
     maya-<name>.json                        engine configuration written by Maya's setup, named after the quantization
     maya-<name>.shared-settings.json        settings saved in the web page for all users, kept by Maya (if any)
+    maya-<name>.json.bak-<date>             the configuration as it was before a run of Maya's setup changed it, kept by Maya
     maya-<name>.log                         engine log
     maya-setup.log                          output of the last run of Maya's setup (kept by the installer)
   models/
@@ -153,7 +168,7 @@ API key: see [API key](#api-key).
 
 `<name>` and `<folder>` depend on the quantization; see the table under [Quantization](#quantization).
 
-Maya's release archive (the archive of the tag v1.1.63) is downloaded from GitHub over HTTPS with `curl`; `git` is not needed. The installer does not verify the archive with a checksum. Everything else is downloaded and verified by Maya's setup: the llama.cpp source at a pinned commit, its Python packages from PyPI, and the model files, the image encoder's files and the drafter from Hugging Face, each checked against a SHA-256 checksum that is fixed in Maya's source. The one exception is the small "refusal direction" file (see [Engine](#engine)): Maya's setup fetches it again in every run from the `main` branch of Maya's model repository and checks only its format.
+Maya's release archive (the archive of the tag v1.2.48) is downloaded from GitHub over HTTPS with `curl`; `git` is not needed. The installer does not verify the archive with a checksum. Everything else is downloaded and verified by Maya's setup: the llama.cpp source at a pinned commit, its Python packages from PyPI, and the model files, the image encoder's files and the drafter from Hugging Face, each checked against a SHA-256 checksum that is fixed in Maya's source. The one exception is the small "refusal direction" file (see [Engine](#engine)): Maya's setup fetches it again in every run from the `main` branch of Maya's model repository and checks only its format.
 
 ## Models
 
@@ -161,6 +176,7 @@ Maya's release archive (the archive of the tag v1.1.63) is downloaded from GitHu
   - https://huggingface.co/zai-org/GLM-5.3-Flash
   - https://docs.z.ai/guides/vlm/glm-5.3-flash
   - Quantized by Project Maya, with the files of the image encoder: https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-GGUF
+  - `Maya-M-Derisked`, in a repository of its own: https://huggingface.co/peasantsmith/GLM-5.3-Flash-Maya-M-Derisked-IQ2_S-GGUF
 - DFlash2 drafter for GLM-5.3-Flash (optional, non-commercial)
   - https://huggingface.co/Anbeeld/GLM-5.3-Flash-DFlash2-GGUF
 
@@ -172,7 +188,7 @@ The files in this repository (the installer and the documentation) are distribut
 
 ### License of GLM-5.3-Flash
 
-The model files downloaded through the installer are not part of this repository. GLM-5.3-Flash is distributed by Z.ai under the MIT License, and so are the quantized files and the image encoder's files of Project Maya that the installer offers. The installer therefore does not ask for a license confirmation.
+The model files downloaded through the installer are not part of this repository. GLM-5.3-Flash is distributed by Z.ai under the MIT License, and so are the quantized files and the image encoder's files of Project Maya that the installer offers (its two repositories on Hugging Face, the one of `Maya-M-Derisked` included, are marked MIT). The installer therefore does not ask for a license confirmation.
 
 - **The DFlash2 drafter is distributed by Anbeeld under CC BY-NC-ND 4.0, for non-commercial use only.** It is downloaded only when `--drafting measure` or `--drafting on` is selected.
 - Project Maya itself is distributed under the MIT License; it is built on ggml / llama.cpp (MIT License).
@@ -181,21 +197,22 @@ The model files downloaded through the installer are not part of this repository
 
 ## Engine
 
-- Project Maya v1.1.63
-  - https://github.com/mw00/project-maya/releases/tag/v1.1.63
-- Maya publishes source only. The installer downloads the archive of the tag, and Maya's setup compiles the GLM engine (`build/maya`) on the machine with `cuda-toolkit-13` (CUDA 13.1) and the default `g++` (15.2) of Ubuntu 26.04. This takes 10 to 30 minutes at the first installation; the image encoder takes 10 to 20 minutes more.
+- Project Maya v1.2.48
+  - https://github.com/mw00/project-maya/releases/tag/v1.2.48
+- Maya publishes source only. The installer downloads the archive of the tag, and Maya's setup compiles the GLM engine (`build/maya`) on the machine with `cuda-toolkit-13` (CUDA 13.1) and the default `g++` (15.2) of Ubuntu 26.04, for the compute capabilities of the selected GPUs. This takes from a few minutes to half an hour at the first installation, depending on the CPU; the image encoder takes 1 to 10 minutes more.
 - The version is pinned: Maya's update check is disabled (`MAYA_UPDATE_CHECK=0`), and the Update button of Maya's page cannot work without a git checkout. Updating Maya means updating this installer and re-running it.
 - Maya's setup and `maya.sh` are always run as the service user, with destdir as its home directory.
-- Maya's setup is run without starting the model (`--no-start`), so the model is loaded only once, by the systemd service. `--drafting measure` and `--calibrate` load it during the installation as well: these loads run inside the installer's session, not inside the systemd unit, so the installer lifts the limit on locked memory for Maya's setup itself (the unit has `LimitMEMLOCK=infinity`).
+- Maya's setup is run without starting the server (`--no-start`); the service is started by systemd afterwards. The tuning (default) and `--drafting measure` load the model during Maya's setup as well: these loads run inside the installer's session, not inside the systemd unit, so the installer lifts the limit on locked memory for Maya's setup itself (the unit has `LimitMEMLOCK=infinity`). With `--no-calibrate` and without `measure` the model is loaded only once, by the service.
+- With several GPUs, Maya's server shows the engine the GPUs of the configuration (their `nvidia-smi` numbers, in PCI bus order) and the engine shares out the layers by itself (`--layer-split auto`).
 - Maya uses the sampling of the model's own configuration for requests that set none (temperature 1.0, top-p 0.95; with `Maya-XS` temperature 0.7, top-p 0.95, min-p 0.05).
 - Conversations are kept: the GLM engine sets aside the conversations it is not working on (four of them by default, under the model folder's `pack/slots`, up to 16 GB, besides checkpoints in RAM), so that a web chat and a coding agent can take turns without the whole prompt being read again. The installer adds `MAYA_GLM_SLOT_KEEP=1`, with which they also survive a restart of the service; a conversation that is not used for seven days is removed.
 - Maya's model management (downloading, deleting and switching models through the page or the Ollama-style `/api/*` paths) is turned off (`MAYA_MODEL_MANAGEMENT=0`). The model is selected by the installer only.
-- Maya's setup also downloads a small file of its own, a "refusal direction" for GLM-5.3-Flash: one direction in the model's internal state (4096 numbers, a few KB) that goes with the model declining a request. The engine loads it switched off, and answers are then the same as without the file. A request can switch it on for itself (`"ablate": true`), and the web chat has a switch for it per chat: while such a request is answered, that direction is taken out of every layer's output, so the model also answers requests it would otherwise refuse. Other users' requests are not affected. The installer leaves this as Maya sets it up, off by default: a quantized model sometimes declines a harmless request by mistake, and this is the way around it.
+- Maya's setup also downloads a small file of its own, a "refusal direction" for GLM-5.3-Flash: one direction in the model's internal state (4096 numbers, a few KB) that goes with the model declining a request. The engine loads it switched off, and answers are then the same as without the file. A request can switch it on for itself (`"ablate": true`), and the web chat has a switch for it per chat: while such a request is answered, that direction is taken out of every layer's output, so the model also answers requests it would otherwise refuse. Other users' requests are not affected. The installer leaves this as Maya sets it up, off by default: a quantized model sometimes declines a harmless request by mistake, and this is the way around it. It is there with every quantization, `Maya-M-Derisked` included, whose weights are changed to the same end (see [Quantization](#quantization)).
 - At start, the engine pins most of the free RAM (all but about 6 GB) and warms its caches; a start takes minutes.
 
 ## Quantization
 
-Selected with `--quant`. All of them are Project Maya's own quantizations of Z.ai's FP8 release. The installer passes the setup id to Maya's setup (`--model <setup id>`).
+Selected with `--quant`. All of them are Project Maya's own quantizations of Z.ai's FP8 release; `Maya-M-Derisked` is one of them with some of its weights edited. The installer passes the setup id to Maya's setup (`--model <setup id>`).
 
 | `--quant` | Maya's setup id | `<folder>` under `models/` | Engine configuration | Download | Memory for the whole model |
 |---|---|---|---|---:|---:|
@@ -203,15 +220,17 @@ Selected with `--quant`. All of them are Project Maya's own quantizations of Z.a
 | `Maya-S24` | `glm-maya-s24` | `Maya-S24` | `maya-maya-s24.json` | 94.7 GB | about 102 GB |
 | `Maya-S` (default) | `glm-maya-s` | `Maya-S-v2-IQ2_XXS` | `maya-maya-s-v2-iq2_xxs.json` | 96.5 GB | about 104 GB |
 | `Maya-M` | `glm-maya-m` | `Maya-M` | `maya-maya-m.json` | 116.0 GB | about 124 GB |
+| `Maya-M-Derisked` | `glm-maya-m-derisked` | `Maya-M-Derisked` | `maya-maya-m-derisked.json` | 116.0 GB | about 124 GB |
 | `Maya-L` | `glm-maya-l` | `Maya-L` | `maya-maya-l.json` | 156.3 GB | about 164 GB |
 
-- The figures are from Maya v1.1.63 (`maya.py`, `docs/MODELS.md`, `docs/MEMORY.md`).
+- The figures are from Maya v1.2.48 (`maya.py`, `docs/MODELS.md`, `docs/MEMORY.md`).
 - Download: the model files. Maya also downloads, with `--vision`, the image encoder's files (1.14 GB) and, with `--drafting measure` or `on`, the drafter (0.7 GB), and builds its pack (about 1 GB) inside the model folder. Kept conversations take up to 16 GB more. The installer checks for the download size plus about 20 GB of free disk space.
-- Memory for the whole model: GPU memory and RAM together that hold every expert, the context aside (see the table under [Options](#options)). With less, Maya keeps as many experts as fit and reads the rest from the SSD, which is much slower. The installer says so when the RAM and the memory of the selected GPU together are less than this figure plus the RAM for the context, and warns and asks whether to continue when the machine has less than 32 GB of RAM, the minimum Maya names.
-- `Maya-S` keeps 97.9% of the zero-shot accuracy of the FP8 model and picks the same next token 83% of the time, as measured by the Maya project; `Maya-S24` 97.7% and 83%, `Maya-M` 97.9% and 86%, `Maya-L` 99.2% and 90%. Maya's documentation gives no figures for `Maya-XS`.
-- `Maya-S24` is `Maya-S` with 4-bit attention, which leaves about 1.5 GB more of the GPU memory for experts. Maya's own setup recommends it instead of `Maya-S` when the GPU has 24 GB or less, where it answers about 14% faster; the installer says so where it asks.
+- Memory for the whole model: GPU memory and RAM together that hold every expert, the context aside (see the table under [Options](#options)). With less, Maya keeps as many experts as fit and reads the rest from the SSD, which is much slower. The installer says so when the RAM and the memory of the selected GPUs together are less than this figure plus the RAM for the context, and warns and asks whether to continue when the machine has less than 32 GB of RAM, the minimum Maya names.
+- `Maya-S` keeps 97.9% of the zero-shot accuracy of the FP8 model and picks the same next token 83% of the time, as measured by the Maya project; `Maya-S24` 97.7% and 83%, `Maya-M` 97.9% and 86%, `Maya-L` 99.2% and 90%. Maya's documentation gives no figures for `Maya-XS` and says of `Maya-M-Derisked` that it is not measured yet.
+- `Maya-S24` is `Maya-S` with 4-bit attention, which leaves about 1.5 GB more of the GPU memory for experts. Maya's own setup recommends it instead of `Maya-S` when no GPU in use has more than 24 GB, where it answers about 14% faster; the installer says so where it asks.
 - `Maya-XS` is made for machines with 64 GB of RAM and a 24 GB GPU. Maya gives it a smaller limit on the thinking (8192 tokens) and a sampling of its own.
-- Not offered, although Maya's setup knows them: `Maya-M-Derisked` (`Maya-M` with a weight edit that reduces refusals; experimental) and turboderp's EXL3 quantizations.
+- `Maya-M-Derisked` is `Maya-M` (the same quantization, files of the same size) with a directional weight edit by Blackfrost_AI that reduces blanket refusals. The Maya project calls it experimental. It is another set of weights, not a setting: it cannot be switched off for a request, and its answers can differ from `Maya-M`'s also where nothing would be declined. For declining less on request only, the other quantizations have Maya's refusal ablation (see [Engine](#engine)).
+- Not offered, although Maya's setup knows them: turboderp's EXL3 quantizations.
 - Unsloth's GGUF files of GLM-5.3-Flash are not offered: Maya's setup cannot download them. It only accepts such files when they are already on the disk, treats them as experimental and has no checksums for them.
 
 ## Architecture
@@ -220,7 +239,7 @@ Selected with `--quant`. All of them are Project Maya's own quantizations of Z.a
 web browser / coding agent
   → nginx (TCP 48080, on the selected network interfaces)
     → Maya server (127.0.0.1:48081; systemd unit glm-maya.service, service user)
-      → Project Maya engine maya (child process of the server; GPU)
+      → Project Maya engine maya (child process of the server; one GPU or several)
         → image encoder maya-vision (started by the server while pictures are read)
 ```
 
@@ -238,8 +257,8 @@ web browser / coding agent
   - If `deepseek-maya.service` or `qwen-strata.service` is running or enabled, the installer stops and disables it before Maya's setup (the summary shown before the installation says so). Maya's setup is not a unit start, so `Conflicts=` alone would leave the other service holding its GPU and RAM at that point. The installers of the other two do the same with `glm-maya.service`. The service installed or re-installed last is therefore the one that runs and that starts at boot.
   - Switch by hand with `sudo systemctl disable --now deepseek-maya qwen-strata && sudo systemctl enable --now glm-maya`, or likewise for one of the others. Keep only one of the three enabled: with more than one enabled, systemd starts only one of them at boot, and which one is not defined.
   - `--uninstall` does not enable `deepseek-maya.service` or `qwen-strata.service` again; it prints the commands to do so.
-  - While `deepseek-maya` or `qwen-strata` is running, its GPU counts as in use for the default GPU selection, so on a first installation give `--gpu` (or answer the question) if they are meant to use the same GPU.
 - **[plamo-3-translate-installer-for-resolute](https://github.com/astanabe/plamo-3-translate-installer-for-resolute)** (`plamo-3-translate-llama.service`, `plamo-3-translate-uwsgi.service`, TCP 18080 and 28080): can run at the same time, on another GPU. Because Maya pins most of the RAM that is free when it starts, the unit is ordered after the two plamo services.
+  - By default this installer takes every usable GPU, also the one that the llama-server of plamo-3-translate uses. Give `--gpu` with the other GPUs (or leave that GPU out when asked) to keep it for plamo-3-translate.
   - `plamo-3-translate-llama.service` counts as started only when its model is loaded (it waits for the `/health` of its llama-server), so at boot Maya starts after llama-server has taken its memory.
   - The same wait applies to `systemctl start glm-maya` or `restart`, and to the start at the end of this installer, while `plamo-3-translate-llama.service` is still loading its model: the command returns when Maya has been started after that. There is no time limit on the plamo side.
   - If llama-server exits while it loads its model, `glm-maya` is started when that first attempt has failed; it does not wait for the retries.
@@ -252,10 +271,10 @@ Maya has a single API key that is either required for everything except the web 
 | Path | Default | Key required with |
 |---|---|---|
 | `/`, `/web/`, `/fonts/`, `/health` | passed on as is (Maya needs no key for them) | — |
-| what the web page needs for chatting: `GET /metrics`, `POST /attach`, `POST /pdf`, `POST /api/tokens`, `GET /v1/strata/stream`, `POST /v1/strata/cancel`, and `GET` of `/settings`, `/mcp`, `/api/context`, `/api/thinking-budget`, `/api/turbo`, `/api/savings` and `/api/update` (read-only; the page asks `/api/update` when it is loaded) | nginx adds the key | `--web-api-key` |
+| what the web page needs for chatting: `GET /metrics`, `POST /attach`, `POST /pdf`, `POST /api/tokens`, `GET /v1/strata/stream`, `POST /v1/strata/cancel`, and `GET` of `/settings`, `/mcp`, `/api/context`, `/api/thinking-budget`, `/api/turbo`, `/api/savings`, `/api/usage` and `/api/update` (read-only; the page asks `/api/update` when it is loaded) | nginx adds the key | `--web-api-key` |
 | `/v1/chat/completions` (used by the web page and by agents) | nginx adds the key | `--web-api-key` for the web page, `--agent-api-key` for other clients |
-| `/v1/messages`, `/v1/responses` and `/v1/responses/...`, `/v1/models`, `/models`, `/props`, `/tokenize`, `/detokenize` | nginx adds the key | `--agent-api-key` |
-| everything else: management (`POST` of `/settings`, `/api/context`, `/api/port`, `/api/thinking-budget`, `/api/turbo`, `/api/update`, `/api/models/...`, `/api/savings/...`; `/status`, `/v1/status`, `/slots`, `/metrics/prometheus`, `/api/report`, ...) | passed on as is: **the key is always required** | — |
+| `/v1/messages`, `/v1/responses` and `/v1/responses/...`, `/v1/models`, `/models`, `/props`, `/tokenize`, `/detokenize`, `/apply-template` | nginx adds the key | `--agent-api-key` |
+| everything else: management (`POST` of `/settings`, `/api/context`, `/api/port`, `/api/thinking-budget`, `/api/turbo`, `/api/update`, `/api/models/...`, `/api/savings/...`, `/api/usage/reset`; `/status`, `/v1/status`, `/slots`, `/metrics/prometheus`, `/api/report`, ...) | passed on as is: **the key is always required** | — |
 
 - Maya's server is the same program for all its models, so the paths are those of deepseek-maya-installer-for-resolute.
 - nginx decides by the normalized path, and where it adds the key Maya is sent exactly that path, so `..` or doubled slashes cannot borrow the key for another path.
@@ -279,14 +298,14 @@ When the model declines a request it should not have declined, the request can b
 
 ## Procedure
 
-1. Ask the user for destdir (default `/opt/glm-maya`), user name (default `glmmaya`), quantization (default `Maya-S`), GPU (only if two or more are usable), context size (default 524288), thinking level (default `max`), drafting (default `skip`), web server port (default 48080), network interfaces to listen on (only if two or more have addresses), whether the web page and the agents need the API key (default no for both), and whether to open the port in ufw (only if ufw is active and the port is not allowed yet); show a summary
-2. Check prerequisites: Ubuntu 26.04 on x86_64 and not WSL, AVX2, the NVIDIA driver (580 or later) and the selected GPU (compute capability 7.5 or higher; 8.0 or higher with `--drafting measure` or `on`), the ports are not in use, destdir is empty or a previous installation, the service user's home directory, free disk space and memory (warn and ask to continue if insufficient)
+1. Ask the user for destdir (default `/opt/glm-maya`), user name (default `glmmaya`), quantization (default `Maya-S`), GPUs (only if two or more are usable; default: all of them but those with less than a quarter of the memory of the largest one), context size (default 524288), thinking level (default `max`), drafting (default `skip`), web server port (default 48080), network interfaces to listen on (only if two or more have addresses), whether the web page and the agents need the API key (default no for both), and whether to open the port in ufw (only if ufw is active and the port is not allowed yet); show a summary
+2. Check prerequisites: Ubuntu 26.04 on x86_64 and not WSL, AVX2, the NVIDIA driver (580 or later) and the selected GPUs (compute capability 7.5 or higher, which the GPUs offered for selection have; 8.0 or higher on every one of them with `--drafting measure` or `on`), the ports are not in use, destdir is empty or a previous installation, the service user's home directory, free disk space and memory (warn and ask to continue if insufficient)
 3. Install missing dependencies via apt: `cuda-toolkit-13 build-essential python3 python3-venv nginx-full curl ca-certificates tar pciutils`, and `ffmpeg` with `--vision`
 4. Create the service user if needed and prepare destdir
-5. Stop the existing `glm-maya` service; stop and disable `deepseek-maya.service` and `qwen-strata.service`, each if it is running or enabled (Maya's setup and the engine need the GPU and the RAM). With `--drafting measure` or `--calibrate`, warn and ask whether to continue if more than 1 GiB of the selected GPU's memory is still in use
+5. Stop the existing `glm-maya` service; stop and disable `deepseek-maya.service` and `qwen-strata.service`, each if it is running or enabled (Maya's setup and the engine need the GPUs and the RAM). If more than 1.5 GiB of the memory of a selected GPU is still in use: with `--drafting measure`, warn and ask whether to continue; else, unless `--no-calibrate` is given, only warn that Maya will skip its tuning
 6. Download Maya's release archive and extract it into `<destdir>/project-maya` (skipped when the pinned version is already there)
 7. Generate the API key, or reuse the existing one, and write `maya.env` and `nginx-key.conf`
-8. Run Maya's setup once as the service user, without questions and without starting the model (`maya.sh --setup --yes --plain --no-start --download-model --model <setup id> --gpu N --context N --port N --parallel N --models-dir <destdir>/models --env MAYA_GLM_SLOT_KEEP=1`, with `--draft mtp`, or `--draft dflash2 --drafting measure` or `on`, with `--no-vision` when pictures are not wanted, and with `--calibrate` when asked for): it creates `.venv`, fetches the llama.cpp source, compiles the engine, downloads and checks the model, builds the pack, compiles the image encoder and downloads its files, writes `maya-<name>.json`, and measures and tunes when asked. Maya's setup also ends without an error when it has done nothing, only warns when the image encoder could not be built, and skips its measurements when the GPU is in use, so the installer checks afterwards that the configuration was written in this run and is for the selected quantization, that the engine and the pack named in the configuration exist, with `--vision` that the configuration names the image encoder and that it exists, and with `--drafting measure` that Maya recorded a result (otherwise it stops); with `--calibrate` it warns when Maya wrote no result. Then set the thinking level in `maya-<name>.json` (`reasoning_effort`), because Maya's setup has no option for it and writes `max` on every run, and remove the configurations and start scripts of other quantizations
+8. Run Maya's setup once as the service user, without questions and without starting the model (`maya.sh --setup --yes --plain --no-start --download-model --model <setup id> --gpu N --context N --port N --parallel N --models-dir <destdir>/models --env MAYA_GLM_SLOT_KEEP=1`, with `--gpus N,M,...` in place of `--gpu N` for several GPUs, with `--draft mtp --no-speed-calibration`, or `--draft dflash2 --drafting measure` or `on`, with `--no-vision` when pictures are not wanted, and with `--calibrate` unless `--no-calibrate` is given): it creates `.venv`, fetches the llama.cpp source, compiles the engine, downloads and checks the model, builds the pack, compiles the image encoder and downloads its files, writes `maya-<name>.json`, measures the drafter when asked and tunes. Maya's setup also ends without an error when it has done nothing, only warns when the image encoder could not be built, and skips its measurements when a GPU is in use, so the installer checks afterwards that the configuration was written in this run and is for the selected quantization, that the engine and the pack named in the configuration exist, that the configuration runs on the selected GPUs, with `--vision` that the configuration names the image encoder and that it exists, and with `--drafting measure` that Maya recorded a result (otherwise it stops); it warns when Maya wrote no result of the tuning. Then set the thinking level in `maya-<name>.json` (`reasoning_effort`), because Maya's setup has no option for it and writes `max` on every run, and remove the configurations of other quantizations with their start scripts and the copies Maya's setup kept of them
 9. Write the systemd unit, the nginx site and the logrotate configuration, test the nginx configuration (on failure the site is disabled again so that other sites are not affected), enable and start the service
 10. Configure ufw as answered in step 1 (if ufw became active after step 1, ask here) and save `install.conf`
 11. Test: wait until `/health` of Maya answers 200 with the model loaded, then check through nginx that `/health` works, that a management request is refused without the key and accepted with it, that the key requirement of `/metrics` and `/v1/models` matches the settings, that `/v1/models` reports the selected context size, and that a short chat completion is answered; the thinking level `/health` reports is shown, with a warning when it is not the selected one or when another level was saved in the settings of the web page. If the quantization changed, offer to delete the model files of the other quantizations
@@ -295,58 +314,64 @@ When the model declines a request it should not have declined, the request can b
 
 - Nothing has been run on real hardware (see below).
 - NVIDIA GPUs of the RTX 20 series or newer only. AMD GPUs, Intel Arc, older NVIDIA GPUs (V100, GTX 10) and WSL are not supported.
-- One GPU only; Maya's multi-GPU operation is not offered. On one GPU the model's own MTP block does not draft; the only drafter is DFlash2, which is licensed for non-commercial use only.
-- `--drafting measure` and `--calibrate` need the selected GPU free (no more than 1 GiB of its memory in use). On a Desktop whose display runs on that GPU this may not be possible without stopping the desktop session.
-- Project Maya's own quantizations only; Unsloth's GGUF files, EXL3 quantizations and `Maya-M-Derisked` are not offered.
+- The default GPU selection does not look at what already uses a GPU, and takes GPUs of different generations together as Maya's own setup does; whether a slower GPU among faster ones helps or holds them back is not known, and `--gpu` leaves it out.
+- On one GPU the model's own MTP block does not draft; the only drafter there is DFlash2, which is licensed for non-commercial use only.
+- The tuning and `--drafting measure` need the selected GPUs free (no more than 1.5 GiB of memory in use on each). On a Desktop whose display runs on one of them with more than that in use, this is not possible without stopping the desktop session: the tuning is then skipped with a warning.
+- The tuning is done again in every run of the installer (10 to 15 minutes) unless `--no-calibrate` is given.
+- Project Maya's own quantizations only; Unsloth's GGUF files and EXL3 quantizations are not offered.
 - None of the four context sizes is among the choices of Maya's own setup; 768K is not mentioned by the Maya project at all.
 - Does not run at the same time as the services of deepseek-maya-installer-for-resolute and qwen-strata-installer-for-resolute; installing one of the three stops and disables the other two.
 - While Maya runs, other programs get little RAM.
 - Requiring the API key for only one of the web page and the agents depends on request headers and can be circumvented on purpose.
 - With the default settings anyone on the networks the web server listens on can use the model without a key; only the management functions are protected. This includes switching on Maya's refusal ablation for one's own requests.
 - Maya's model management and its Ollama-style API are turned off, and Maya cannot update itself.
-- Kept conversations use up to 16 GB under `models/` in addition to the figures in the table.
+- Kept conversations use up to 16 GB under `models/` in addition to the figures in the table. The copies Maya's setup keeps of a configuration it changed (`maya-<name>.json.bak-<date>`, a few KB each) are not removed while that quantization is selected.
 - Claude Code and other Anthropic-compatible clients that call `/v1/messages/count_tokens` get a 404 for that call.
 - TLS is out of scope.
 
 ## Verification
 
-The installer has not been run on real hardware. The development machine has no supported GPU: what is written here about Maya comes from reading the documentation and the source of Maya v1.1.63 (2026-11-17), what is written about the model from Z.ai's documentation and model card, and what is written about the apt packages from the package index and the package contents of Ubuntu 26.04.1 (`cuda-toolkit-13` 13.1.1 in `multiverse`; its headers accept GCC up to 15; `nvcc` is installed as `/usr/local/cuda-13.1/bin/nvcc`, where Maya looks for it).
+The installer has not been run on real hardware. The development machine has no supported GPU: what is written here about Maya comes from reading the documentation and the source of Maya v1.2.48 (2026-12-31), what is written about the model from Z.ai's documentation and model card, and what is written about the apt packages from the package index and the package contents of Ubuntu 26.04.1 (`cuda-toolkit-13` 13.1.1 in `multiverse`; its headers accept GCC up to 15; `nvcc` is installed as `/usr/local/cuda-13.1/bin/nvcc`, where Maya looks for it).
 
-Checked on the development machine (2026-11-17), without root and without a GPU, by sourcing the installer into test scripts (as for deepseek-maya-installer-for-resolute):
+Checked on the development machine (2026-12-31), without root and without a GPU, by sourcing the installer into test scripts (as for deepseek-maya-installer-for-resolute):
 
 - `bash -n` and `shellcheck` 0.11 (no findings)
-- Settings: the order option, environment variable, `install.conf`, default; every invalid value stops the installer (among them `Maya-M-Derisked`, a context size outside the four choices, `--thinking medium`, `xhigh`, `auto` and a number, `--drafting off`, `--drafting on` and `measure` with `--parallel` above 1); `--calibrate` is neither saved nor read from `install.conf`
-- The questions on a pseudo-terminal, and the note about `Maya-S24` (shown when no usable GPU, or the one named with `--gpu`, has more than 24.5 GB)
-- GPU selection with a stand-in for `nvidia-smi` (the default, the conversion of the PCI address to Maya's number, a saved GPU that is gone), the driver floor, the compute capability (7.5, and 8.0 for the drafter), the memory check (the whole model plus the RAM for the context times `--parallel`), the disk space check, and the warning about a GPU in use with `--drafting measure` or `--calibrate`
-- Generated files: the systemd unit for each quantization (`systemd-analyze verify` reports nothing), the logrotate file (`logrotate -d` with a user that exists), `install.conf`, `maya.env` and `nginx-key.conf` (the key kept on a re-run), the removal of the site link when `nginx -t` fails
-- `deepseek-maya.service` and `qwen-strata.service` with a stand-in for `systemctl`: each and both, enabled or running, are announced in the summary and stopped and disabled; installed but idle, or not installed, nothing is done; the hints after `--uninstall`
-- Maya's setup with a stand-in for `maya.sh` and for the release archive: the arguments for every combination of the five quantizations, the three `--drafting` settings, `--vision` and `--calibrate`; its environment; the checks afterwards (a setup that fails, that does nothing, that writes the configuration of another quantization, without the engine, without the pack, without the image encoder, with a measurement that did not run or broke off, without a tuning result); `reasoning_effort` for each level with the rest of the configuration (among it the refusal ablation) left as it was; the removal of an API key from the configuration; the removal of the configurations of other quantizations, each by its name; a tree of another version replaced with the configuration carried over
-- The nginx site in a private nginx in front of a small server that enforces the key as Maya does: the four combinations of `--web-api-key` and `--agent-api-key`, for every path of the table under [API key](#api-key), without a key, with a placeholder key and with the real one, as a page and as another client, `GET` against other methods, and paths with `..`, encoded dots and slashes, doubled slashes and trailing slashes
-- The installer's own tests at the end against that server, including the warnings about the thinking level (another level reported by `/health`, another level saved in the page, `GET /settings` not readable), and the whole installation from the summary to the final message with stand-ins for apt, `useradd`, `systemctl` and Maya (first installation, a re-run with another quantization, a re-run from `install.conf`, a failed measurement, `--uninstall`)
-- The offer to delete other quantizations: only their own folders, never `GLM-5.3-Flash-DFlash2/`, `refusal-directions/` or a folder the installer does not offer (`Maya-M-Derisked`); not with `--yes`
+- Settings: the order option, environment variable, `install.conf`, default; the six quantizations in any case; invalid values stop the installer (among them a quantization that is not offered, a context size outside the four choices, `--thinking medium`, `xhigh`, `auto` and a number, `--drafting off`, `--drafting on` and `measure` with `--parallel` above 1); the tuning is on unless `--no-calibrate` or `GLMMAYA_CALIBRATE=no` is given, and is neither saved in nor read from `install.conf`
+- GPU selection with a stand-in for `nvidia-smi`: one GPU; two GPUs; three GPUs of two generations (all taken, the most memory first); a GPU below a quarter of the largest one left out and one at exactly a quarter kept; a GPU too old for CUDA 13 beside usable ones (left out, refused when named) and alone (the installer stops before the questions); 17 GPUs (16 taken); the conversion of the PCI addresses to Maya's numbers in the order given to Maya; `--gpu` with one address, several, short ones and `nvidia-smi`'s form, GPUs of different generations, `auto` and `all`, and what stops (a number, an unknown GPU, more than 16); a saved selection that is kept and one that is gone (chosen again with a warning)
+- The questions on a pseudo-terminal, among them the list of GPUs: every usable GPU with a number, the default answer `1,2,4` where the third of four is a small card, a GPU that is too old named without a number, any numbers and `all` accepted, invalid answers asked again; and the note about `Maya-S24` (shown when no GPU of the selection, or of the default selection, has more than 24.5 GB)
+- The driver floor, the compute capability (the lowest of the selection: 8.0 for the drafter also with one older GPU among newer ones; not reported: a warning), the memory check (the RAM and the memory of all selected GPUs against the whole model plus the RAM for the context times `--parallel`), the disk space check, and the look at GPUs in use: nothing up to 1536 MiB; above it a warning when only the tuning is affected and a question with `--drafting measure`; only the selected GPUs count
+- Generated files: the systemd unit for each quantization (`systemd-analyze verify` reports nothing about it), the logrotate file (`logrotate -d` with a user that exists), `install.conf`, `maya.env` and `nginx-key.conf` (the key kept on a re-run), the removal of the site link when `nginx -t` fails
+- `deepseek-maya.service` and `qwen-strata.service` with a stand-in for `systemctl`: each and both, enabled, running or starting, are announced in the summary and stopped and disabled before Maya's setup; installed but idle, or not installed, nothing is done; a unit that cannot be stopped stops the installer; the hints after `--uninstall`
+- Maya's setup with a stand-in for `maya.sh` and for the release archive: the arguments for every combination of the six quantizations, the three `--drafting` settings, `--vision`, the tuning and one or two GPUs (`--gpu N` or `--gpus N,M`; 144 combinations); its environment and its empty standard input; the checks afterwards (a setup that fails, that does nothing, that writes the configuration of another quantization or one for other GPUs, without the engine, without the pack, a pack under another name, without the image encoder, with a measurement that did not run or broke off or that keeps the MTP block, without a tuning result); `reasoning_effort` for each level with the rest of the configuration (among it the refusal ablation) left as it was; the removal of an API key from the configuration; the removal of the configurations of other quantizations with the copies Maya's setup kept of them, each by its name, while a configuration of the user's own, the logs and the copies of the selected quantization stay; a tree of another version replaced with the configuration and the saved settings carried over
+- The nginx site in a private nginx in front of a small server that enforces the key as Maya does: the four combinations of `--web-api-key` and `--agent-api-key`, for every path of the table under [API key](#api-key), without a key, with a placeholder key and with the real one, as a page and as another client, `GET` against other methods, query strings, and paths with `..`, encoded dots and slashes, doubled slashes and trailing slashes
+- The installer's own tests at the end against that server, including the warnings about the thinking level (another level reported by `/health`, another level saved in the page, `GET /settings` not readable, other spellings of the same level), and the whole installation from the summary to the final message with stand-ins for apt, `useradd`, `systemctl` and Maya (first installation on two GPUs and on one, a re-run with another quantization from `install.conf`, a failed measurement, a skipped tuning, a GPU in use, `--uninstall`)
+- The offer to delete other quantizations: only their own folders, never `GLM-5.3-Flash-DFlash2/`, `refusal-directions/`, a folder the installer does not offer (an EXL3 quantization) or one that another folder uses through symbolic links; not when the installer does not run interactively
 
-The stand-ins behave as the source of Maya v1.1.63 was read; they prove nothing about Maya itself.
+The stand-ins behave as the source of Maya v1.2.48 was read; they prove nothing about Maya itself. Not checked there, because it needs root: the limit on locked memory that the installer lifts for Maya's setup.
 
-To be done on real hardware (planned machine: Ryzen Threadripper PRO 3995WX, 512 GB DDR4-3200, GeForce RTX 5080 Ti 12 GB):
+To be done on real hardware (planned machine: Ryzen Threadripper PRO 3995WX, 512 GB DDR4-3200, GeForce RTX 5080 Ti 12 GB; it has one GPU, so everything about several GPUs needs another machine):
 
 - `apt-get install --no-install-recommends cuda-toolkit-13` provides `nvcc` (the installer stops after apt if it finds none)
-- The GPU selected by PCI address is the one Maya loads (compare the memory in use per GPU in `nvidia-smi`)
+- The GPUs selected by PCI address are the ones Maya loads (compare the memory in use per GPU in `nvidia-smi`)
 - The engine and the image encoder build with `cuda-toolkit-13`, `g++` 15.2 and Python 3.14 (Maya's Python packages install into `.venv`); if the build refuses the compiler, `g++-14` with Maya's `--host-compiler g++-14` is the fallback
 - Maya's setup runs to the end without a terminal and without questions with `--yes --plain --no-start --download-model`, accepts `--model glm-maya-s` and the other setup ids, and names the folder, the pack and the configuration as in the table under [Quantization](#quantization)
+- Maya's estimate for one GPU lets the selected quantization through on the 12 GB GPU with each context size (by its figures, as read, `Maya-S` and `Maya-M` fit on 12 GB and `Maya-L` only just; memory that something else uses on the GPU counts against it)
 - The service starts with each context size on the 12 GB GPU (Maya's setup never offers them itself), `/v1/models` reports it, and the RAM a context takes is about what the table says
 - `MAYA_API_KEY`, `MAYA_MODEL_MANAGEMENT=0` and `MAYA_UPDATE_CHECK=0` from the unit's `EnvironmentFile` are what the server enforces
 - Each `--thinking` value is accepted at start, and `none` gives an answer without thinking
-- `--drafting measure` and `on` (the download, the measurement, what the configuration keeps: `installer.speed_calibration` with `kept`, as the installer reads it), a measurement while the GPU is in use (the installer stops), and a re-run with `skip` afterwards
+- The tuning as it runs by default: the time it takes, what it writes (`calibration.json` in `<destdir>/.config/project-maya/`), that a run with `--no-calibrate` keeps the result, and what Maya does with 1 to 1.5 GiB of GPU memory in use (it should tune and say so) and with more (it should skip, and the installer warn)
+- `--drafting skip`: that Maya's setup measures nothing with `--draft mtp --no-speed-calibration` (as read, v1.2.48 has a measurement of how many tokens the MTP block drafts at a time, which this option leaves out), and whether a start of the service then says that it skipped one
+- `--drafting measure` and `on` (the download, the measurement, what the configuration keeps: `installer.speed_calibration` with `kept`, as the installer reads it), a measurement while a GPU is in use (the installer stops), and a re-run with `skip` afterwards
 - Pictures, a PDF and a short video in the web chat and through the APIs
-- `--calibrate`: the time it takes, what it writes (`calibration.json` in `<destdir>/.config/project-maya/`), and that a later run without it keeps the result
-- The engine loads of `--drafting measure` and `--calibrate` during Maya's setup: whether the lifted limit on locked memory reaches the engine through `runuser` (`ulimit -l` of the engine process), and whether `systemd-oomd` or the memory limits of the session the installer runs in (it is not the unit's cgroup) get in the way
-- A complete installation, a re-run, a re-run with another quantization (the old configuration removed, the service started with the new one), and `--uninstall`
+- The engine loads of the tuning and of `--drafting measure` during Maya's setup: whether the lifted limit on locked memory reaches the engine through `runuser` (`ulimit -l` of the engine process), and whether `systemd-oomd` or the memory limits of the session the installer runs in (it is not the unit's cgroup) get in the way
+- A complete installation, a re-run, a re-run with another quantization (the old configuration removed, the service started with the new one), `Maya-M-Derisked`, and `--uninstall`
 - The body of `/health` (`"status": "ok"`, `"unloaded": false`, `max_context`, `model`, `defaults.reasoning_effort`), of `/v1/models` (`context_length`) and of `GET /settings` (`defaults.reasoning_effort` after a level was saved in the page) as the installer reads them, and `GET /status` as the management request of the final test
 - `logrotate -d /etc/logrotate.d/glm-maya`
-- Through nginx: a reply in the web chat (PC and smartphone) without an "API key needed" message when `--web-api-key` is off, replies from `/v1/chat/completions` and `/v1/messages`, 401 for a management request without the key and 200 with it; the list of paths the web page needs (see [API key](#api-key)) is complete
+- Through nginx: a reply in the web chat (PC and smartphone) without an "API key needed" message when `--web-api-key` is off, the token usage in the page's settings (`GET /api/usage`), replies from `/v1/chat/completions` and `/v1/messages`, 401 for a management request without the key and 200 with it; the list of paths the web page needs (see [API key](#api-key)) is complete
 - A web chat and a coding agent taking turns reuse their kept conversations, also after a restart of the service
 - `systemctl stop` and `restart` timings
 - Whether `systemd-oomd` leaves the service alone while it loads (Maya's setup warns about it on machines with 128 GB of RAM or more)
 - With deepseek-maya-installer-for-resolute and qwen-strata-installer-for-resolute installed: installing any one of the three stops and disables the other two, `systemctl start` of one stops the one that is running, and only the enabled one starts at boot
 - Side by side with plamo-3-translate-installer-for-resolute, each on its own GPU, and after a reboot Maya started only when the llama-server of plamo-3-translate has loaded its model (`systemd-analyze critical-chain glm-maya.service`, journal timestamps)
-- Speed (reading a prompt and writing an answer) with `Maya-S`, `Maya-S24` and `Maya-L` at 256K, 512K, 768K and 1M, with each thinking level, and whether `--drafting measure` keeps the drafter
+- Speed (reading a prompt and writing an answer) with `Maya-S`, `Maya-S24` and `Maya-L` at 256K, 512K, 768K and 1M, with each thinking level, with and without the tuning, and whether `--drafting measure` keeps the drafter
+- On a machine with two or more GPUs: the default selection, Maya's setup with `--gpus`, the GPUs the engine loads and how it shares out the layers, drafting with the MTP block, the tuning, `--drafting measure` against the MTP block; GPUs of two generations together (the engine built for both), and a small card that is selected although the default leaves it out
