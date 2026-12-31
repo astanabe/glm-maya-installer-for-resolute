@@ -119,6 +119,7 @@ GLMMAYAINS_TMP=""
 GLMMAYAINS_MODEL_ID=""
 GLMMAYAINS_N_CTX=""
 GLMMAYAINS_EFFORT=""
+GLMMAYAINS_NOTES=""        # the warnings and tips of Maya's setup, one a line, repeated in the final message
 
 # ---------------------------------------------------------------- utilities
 
@@ -1384,6 +1385,55 @@ print("key-removed" if had_key else "ok")
   info "Thinking level: $(thinking_label) (reasoning_effort in $GLMMAYAINS_cfg)"
 }
 
+# The size of the chunks a prompt is read in (--prefill in the engine arguments) is always
+# "auto": the engine then takes the largest chunk the GPUs can hold, up to 32768 tokens on
+# one GPU and 8192 on a split.  Maya's setup writes "auto" into a new configuration but keeps
+# what the configuration before had (a number set in the Models page or by hand), and on a
+# split with much RAM it prints the tip to set 32768, without doing so.  The tip is not
+# followed and a number is put back to "auto" after every setup run: "auto" is the setting
+# Maya's own setup starts with and the safe one.  Done as the service user, with the service
+# stopped, through a temporary file.
+set_prefill() {
+  local GLMMAYAINS_cfg GLMMAYAINS_out
+  GLMMAYAINS_cfg=$(maya_config)
+  GLMMAYAINS_out=$(run_as "${GLMMAYAINS_VAL[USER]}" "${GLMMAYAINS_VAL[DESTDIR]}" python3 -I -c '
+import json, os, sys
+path = sys.argv[1]
+with open(path, encoding="utf-8") as f:
+    cfg = json.load(f)
+args = cfg.get("args") if isinstance(cfg, dict) else None
+if not isinstance(args, list):
+    sys.exit("no engine arguments in " + path)
+cur = str(args[args.index("--prefill") + 1]) if "--prefill" in args[:-1] else ""
+if cur == "auto":
+    print("auto")
+    sys.exit(0)
+if cur:
+    args[args.index("--prefill") + 1] = "auto"
+else:
+    args += ["--prefill", "auto"]
+tmp = path + ".tmp"
+with open(tmp, "w", encoding="utf-8") as f:
+    json.dump(cfg, f, indent=1)
+os.replace(tmp, path)
+print(cur or "none")
+' "$GLMMAYAINS_cfg" </dev/null) || die "cannot set --prefill auto in $GLMMAYAINS_cfg"
+  case $GLMMAYAINS_out in
+    auto) ;;
+    none) info "Prompt chunks: --prefill auto added to $GLMMAYAINS_cfg" ;;
+    *) info "Prompt chunks: --prefill $GLMMAYAINS_out in $GLMMAYAINS_cfg was put back to auto (the installer always uses auto)" ;;
+  esac
+}
+
+# Maya's setup prints warnings ("[!]") and advice about the configuration ("tip: ..." and
+# "warning: ...") that neither it nor the installer acts on.  They are kept for the final
+# message: hours of output lie between them and the end.
+collect_maya_notes() {
+  GLMMAYAINS_NOTES=$(sed -n -e 's/^[[:space:]]*\[!\][[:space:]]*//p' \
+    -e 's/^[[:space:]]*\[ok\][[:space:]]*\(tip: .*\)$/\1/p' -e 's/^[[:space:]]*\[ok\][[:space:]]*\(warning: .*\)$/\1/p' \
+    "$(maya_tree)/maya-setup.log" 2>/dev/null || true)
+}
+
 # Each quantization has a configuration of its own, so a change of quantization leaves the
 # old one beside the new one.  The configurations of the other quantizations are removed
 # with what belongs to them (the settings before a change made in the web page, the settings
@@ -1865,6 +1915,11 @@ $GLMMAYAINS_MODEL (${GLMMAYAINS_VAL[QUANT]}) with Project Maya $GLMMAYAINS_MAYA_
                     (web page: enter it under Settings > Connect your tools, once
                     in each browser; coding agents: give it as their API key)
 EOF
+  if [[ -n $GLMMAYAINS_NOTES ]]; then
+    echo
+    echo "Warnings and tips of Maya's setup in this run (not acted on by the installer; $(maya_tree)/maya-setup.log):"
+    echo "  - ${GLMMAYAINS_NOTES//$'\n'/$'\n'  - }"
+  fi
   echo
 }
 
@@ -1889,6 +1944,8 @@ do_install() {
   write_key_files
   setup_maya
   set_thinking
+  set_prefill
+  collect_maya_notes
   remove_other_configs
   write_unit
   write_logrotate
