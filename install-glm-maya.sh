@@ -19,7 +19,6 @@ readonly GLMMAYAINS_APP_NAME="glm-maya"
 readonly GLMMAYAINS_CONF_DIR="/etc/$GLMMAYAINS_APP_NAME"
 readonly GLMMAYAINS_CONF_FILE="$GLMMAYAINS_CONF_DIR/install.conf"
 readonly GLMMAYAINS_ENV_FILE="$GLMMAYAINS_CONF_DIR/maya.env"
-readonly GLMMAYAINS_NGINX_KEY_FILE="$GLMMAYAINS_CONF_DIR/nginx-key.conf"
 readonly GLMMAYAINS_UNIT="$GLMMAYAINS_APP_NAME.service"
 readonly GLMMAYAINS_UNIT_DIR="/etc/systemd/system"
 readonly GLMMAYAINS_NGINX_SITE="/etc/nginx/sites-available/$GLMMAYAINS_APP_NAME"
@@ -101,11 +100,11 @@ readonly GLMMAYAINS_HEALTH_TIMEOUT=3600
 
 # Settings: KEY -> default.  Values come from options > environment > install.conf > default.
 # GPU: empty or "auto" = the default GPUs, "all" = every usable GPU (see validate_gpus).
-readonly GLMMAYAINS_KEYS="DESTDIR USER QUANT GPU CTX_SIZE THINKING DRAFTING WEB_PORT MAYA_PORT INTERFACES WEB_API_KEY AGENT_API_KEY PARALLEL VISION"
+readonly GLMMAYAINS_KEYS="DESTDIR USER QUANT GPU CTX_SIZE THINKING DRAFTING WEB_PORT MAYA_PORT INTERFACES PARALLEL VISION"
 declare -A GLMMAYAINS_DEFAULT=(
   [DESTDIR]=/opt/glm-maya [USER]=glmmaya [QUANT]=Maya-S [GPU]="" [CTX_SIZE]=524288
   [THINKING]=max [DRAFTING]=skip [WEB_PORT]=48080 [MAYA_PORT]=48081 [INTERFACES]=all
-  [WEB_API_KEY]=no [AGENT_API_KEY]=no [PARALLEL]=1 [VISION]=yes
+  [PARALLEL]=1 [VISION]=yes
 )
 declare -A GLMMAYAINS_ARG=() GLMMAYAINS_VAL=() GLMMAYAINS_SAVED=() GLMMAYAINS_FROM_USER=()
 GLMMAYAINS_ACTION=install
@@ -135,6 +134,8 @@ Installs $GLMMAYAINS_MODEL with the Project Maya $GLMMAYAINS_MAYA_VERSION infere
 systemd service behind nginx (web chat page and OpenAI/Anthropic-compatible API).
 Values that are not given are asked interactively; when standard input is
 not a terminal, defaults are used.  Re-running updates the installation.
+The web chat page and coding agents always need the API key, which is
+generated at the first installation and shown at the end.
 
 Options asked interactively when not given (environment variable in brackets):
   --destdir DIR            install directory and home of the service user
@@ -172,11 +173,6 @@ Options asked interactively when not given (environment variable in brackets):
                            connections from other hosts [GLMMAYA_INTERFACES] (default
                            all; asked when two or more interfaces have addresses);
                            127.0.0.1 always works
-  --web-api-key            require the API key for the web chat page
-  --no-web-api-key         do not require it (default) [GLMMAYA_WEB_API_KEY=yes|no]
-  --agent-api-key          require the API key for the API used by coding agents
-  --no-agent-api-key       do not require it (default) [GLMMAYA_AGENT_API_KEY=yes|no]
-                           The management paths always require the API key.
   --open-ports             open the web server port in ufw when ufw is active
   --no-open-ports          do not open ports in ufw [GLMMAYA_OPEN_PORTS=yes|no]
                            (default: ask when ufw is active)
@@ -253,17 +249,6 @@ ask() {  # ask KEY "prompt" [extra help]: sets VAL[KEY] unless given by option/e
   GLMMAYAINS_answer=$(trim "$GLMMAYAINS_answer")
   [[ -n $GLMMAYAINS_answer ]] && GLMMAYAINS_VAL[$GLMMAYAINS_key]=$GLMMAYAINS_answer
   return 0
-}
-
-ask_bool() {  # ask_bool KEY "question": sets VAL[KEY] to yes/no unless given by option/env
-  local GLMMAYAINS_key=$1 GLMMAYAINS_default=n
-  [[ -n ${GLMMAYAINS_FROM_USER[$GLMMAYAINS_key]:-} || $GLMMAYAINS_INTERACTIVE != yes ]] && return 0
-  [[ ${GLMMAYAINS_VAL[$GLMMAYAINS_key]} != yes ]] || GLMMAYAINS_default=y
-  if ask_yn "$2" "$GLMMAYAINS_default"; then
-    GLMMAYAINS_VAL[$GLMMAYAINS_key]=yes
-  else
-    GLMMAYAINS_VAL[$GLMMAYAINS_key]=no
-  fi
 }
 
 human() { numfmt --to=iec --suffix=B "$1"; }
@@ -350,10 +335,6 @@ parse_args() {
       --destdir=*|--user=*|--quant=*|--gpu=*|--ctx-size=*|--thinking=*|--drafting=*|--web-port=*|--maya-port=*|--interfaces=*|--parallel=*)
         GLMMAYAINS_key=${GLMMAYAINS_opt%%=*}; GLMMAYAINS_key=${GLMMAYAINS_key#--}; GLMMAYAINS_key=${GLMMAYAINS_key//-/_}; GLMMAYAINS_key=${GLMMAYAINS_key^^}
         GLMMAYAINS_ARG[$GLMMAYAINS_key]=${GLMMAYAINS_opt#*=}; shift ;;
-      --web-api-key) GLMMAYAINS_ARG[WEB_API_KEY]=yes; shift ;;
-      --no-web-api-key) GLMMAYAINS_ARG[WEB_API_KEY]=no; shift ;;
-      --agent-api-key) GLMMAYAINS_ARG[AGENT_API_KEY]=yes; shift ;;
-      --no-agent-api-key) GLMMAYAINS_ARG[AGENT_API_KEY]=no; shift ;;
       --vision) GLMMAYAINS_ARG[VISION]=yes; shift ;;
       --no-vision) GLMMAYAINS_ARG[VISION]=no; shift ;;
       --calibrate) GLMMAYAINS_CALIBRATE=yes; shift ;;
@@ -405,11 +386,9 @@ resolve_values() {
     [[ -n $GLMMAYAINS_CALIBRATE ]] || die "invalid value for GLMMAYA_CALIBRATE: $GLMMAYA_CALIBRATE (use yes or no)"
   fi
   [[ -n $GLMMAYAINS_CALIBRATE ]] || GLMMAYAINS_CALIBRATE=yes
-  for GLMMAYAINS_key in WEB_API_KEY AGENT_API_KEY VISION; do
-    GLMMAYAINS_b=$(yesno "${GLMMAYAINS_VAL[$GLMMAYAINS_key]}")
-    [[ -n $GLMMAYAINS_b ]] || die "invalid value for GLMMAYA_$GLMMAYAINS_key: ${GLMMAYAINS_VAL[$GLMMAYAINS_key]} (use yes or no)"
-    GLMMAYAINS_VAL[$GLMMAYAINS_key]=$GLMMAYAINS_b
-  done
+  GLMMAYAINS_b=$(yesno "${GLMMAYAINS_VAL[VISION]}")
+  [[ -n $GLMMAYAINS_b ]] || die "invalid value for GLMMAYA_VISION: ${GLMMAYAINS_VAL[VISION]} (use yes or no)"
+  GLMMAYAINS_VAL[VISION]=$GLMMAYAINS_b
   return 0
 }
 
@@ -862,8 +841,6 @@ prompt_values() {
   measure  Maya downloads it (0.7 GB), measures it (5 to 20 minutes) and keeps it only if it is faster
   on       Maya downloads it and uses it without measuring"
   ask WEB_PORT "Web server port"
-  ask_bool WEB_API_KEY "Require the API key for the web chat page?"
-  ask_bool AGENT_API_KEY "Require the API key for the API used by coding agents?"
 }
 
 validate() {
@@ -907,8 +884,6 @@ validate() {
   validate_interfaces
 }
 
-key_label() { if [[ $1 == yes ]]; then echo "required"; else echo "not required"; fi; }
-
 thinking_label() { echo "${GLMMAYAINS_VAL[THINKING]}"; }
 
 # The drafter's license is shown wherever the drafter is selected.
@@ -946,9 +921,7 @@ Installation settings:
   Listen on            : $(interfaces_label)
   Open ports in ufw    : $(ufw_label)
   Maya                 : 127.0.0.1:${GLMMAYAINS_VAL[MAYA_PORT]}
-  API key, web page    : $(key_label "${GLMMAYAINS_VAL[WEB_API_KEY]}")
-  API key, agents      : $(key_label "${GLMMAYAINS_VAL[AGENT_API_KEY]}")
-  API key, management  : required (always)
+  API key              : required (web chat page, coding agents and management)
 EOF
   GLMMAYAINS_others=$(exclusive_units_in_use | paste -sd, -)
   if [[ -n $GLMMAYAINS_others ]]; then
@@ -1261,8 +1234,9 @@ install_maya() {
 
 # Keep the API key across re-runs so that clients keep working.  maya.env is read by
 # systemd (EnvironmentFile) and may be read by the service user; it also carries Maya's
-# switches.  nginx-key.conf is included by the nginx site and defines $glmmaya_bearer.
-# shellcheck disable=SC2016
+# switches.  Maya demands the key itself; nginx does not hold it (a nginx-key.conf written
+# by an installer that let nginx add the key is removed).  A new key is generated when
+# maya.env has none: delete its MAYA_API_KEY line to replace a key.
 write_key_files() {
   local GLMMAYAINS_key=""
   install -d -m 0755 "$GLMMAYAINS_CONF_DIR"
@@ -1275,14 +1249,11 @@ write_key_files() {
   fi
   GLMMAYAINS_API_KEY=$GLMMAYAINS_key
   ( umask 077
-    printf '# Generated by install-glm-maya.sh; changes are overwritten on re-run.\nMAYA_API_KEY=%s\nMAYA_UPDATE_CHECK=0\nMAYA_MODEL_MANAGEMENT=0\n' "$GLMMAYAINS_key" > "$GLMMAYAINS_ENV_FILE.tmp"
-    printf '# Generated by install-glm-maya.sh; changes are overwritten on re-run.\nset $glmmaya_bearer "Bearer %s";\n' "$GLMMAYAINS_key" > "$GLMMAYAINS_NGINX_KEY_FILE.tmp" )
+    printf '# Generated by install-glm-maya.sh; changes are overwritten on re-run.\nMAYA_API_KEY=%s\nMAYA_UPDATE_CHECK=0\nMAYA_MODEL_MANAGEMENT=0\n' "$GLMMAYAINS_key" > "$GLMMAYAINS_ENV_FILE.tmp" )
   chown "root:${GLMMAYAINS_VAL[USER]}" "$GLMMAYAINS_ENV_FILE.tmp"
   chmod 0640 "$GLMMAYAINS_ENV_FILE.tmp"
-  chown root:root "$GLMMAYAINS_NGINX_KEY_FILE.tmp"
-  chmod 0600 "$GLMMAYAINS_NGINX_KEY_FILE.tmp"
   mv -f "$GLMMAYAINS_ENV_FILE.tmp" "$GLMMAYAINS_ENV_FILE"
-  mv -f "$GLMMAYAINS_NGINX_KEY_FILE.tmp" "$GLMMAYAINS_NGINX_KEY_FILE"
+  rm -f "$GLMMAYAINS_CONF_DIR/nginx-key.conf"
 }
 
 # Run Maya's setup once as the service user, without questions and without starting the
@@ -1505,46 +1476,16 @@ EOF
   chmod 0644 "$GLMMAYAINS_LOGROTATE_FILE"
 }
 
-# nginx_location PATH MODE [prefix]: print a location for an exact path, or with "prefix"
-# for everything below PATH (which then ends with a slash).  MODE: add (nginx adds the API
-# key), get (nginx adds it to GET requests only), chat (per request, see nginx_site) or
-# pass (the client's own headers).  The URI in proxy_pass makes Maya see exactly the
-# (normalized) path nginx matched.
-# shellcheck disable=SC2016
-nginx_location() {
-  local GLMMAYAINS_auth="" GLMMAYAINS_up="http://127.0.0.1:${GLMMAYAINS_VAL[MAYA_PORT]}" GLMMAYAINS_match="= "
-  [[ ${3:-} != prefix ]] || GLMMAYAINS_match=""
-  case $2 in
-    add) GLMMAYAINS_auth='        proxy_set_header Authorization $glmmaya_bearer;
-        proxy_set_header X-Api-Key "";' ;;
-    get) GLMMAYAINS_auth='        proxy_set_header Authorization $glmmaya_get_auth;
-        proxy_set_header X-Api-Key $glmmaya_get_xkey;' ;;
-    chat) GLMMAYAINS_auth='        proxy_set_header Authorization $glmmaya_chat_auth;
-        proxy_set_header X-Api-Key $glmmaya_chat_xkey;' ;;
-  esac
-  if [[ -z $GLMMAYAINS_auth ]]; then
-    printf '    location %s%s {\n        proxy_pass %s%s;\n    }\n' "$GLMMAYAINS_match" "$1" "$GLMMAYAINS_up" "$1"
-  else
-    # proxy_set_header is inherited only as a whole, so the server-level ones are repeated.
-    printf '    location %s%s {\n        proxy_pass %s%s;\n        proxy_set_header Host $http_host;\n        proxy_set_header X-Forwarded-Proto $scheme;\n%s\n    }\n' \
-      "$GLMMAYAINS_match" "$1" "$GLMMAYAINS_up" "$1" "$GLMMAYAINS_auth"
-  fi
-}
-
-# Print the nginx site.  Maya always has an API key; nginx adds it to the requests that
-# may be made without one:
-#   web page (/metrics, /attach, ...; GET of /settings, /mcp, ...)   unless --web-api-key
-#   agents (/v1/messages, /v1/responses, /v1/models, ...)            unless --agent-api-key
-#   /v1/chat/completions (used by both)      by both settings; when they differ, a request
-#       counts as the web page's if the browser says so: Sec-Fetch-Site: same-origin, or
-#       (browsers send Sec-Fetch-* only to HTTPS and localhost) an Origin equal to the Host.
-#       Other clients can forge these headers.
-# Everything else, including all management requests (POST of /settings, /api/context,
-# ...), is passed on with the client's own headers, so Maya demands the key there.  Unknown
-# paths therefore fail safe.
+# Print the nginx site.  Maya always has an API key and demands it itself for everything but
+# its web page (/, /web/, /fonts/) and /health, from the page and from agents alike, so every
+# request is passed on with the client's own headers and nginx never holds the key.
+# One request is refused here: a change of Maya's port (any method but GET on /api/port).
+# A holder of the key could make it through the page, and Maya would then move away from the
+# port this site and the unit name until the installer is run again.  Maya drops slashes at
+# the end of a path before it compares it, hence the pattern; nginx matches the normalized
+# path (decoded, without "..", doubled slashes merged).
 nginx_site() {
-  local GLMMAYAINS_port=${GLMMAYAINS_VAL[WEB_PORT]} GLMMAYAINS_web=${GLMMAYAINS_VAL[WEB_API_KEY]} GLMMAYAINS_agent=${GLMMAYAINS_VAL[AGENT_API_KEY]}
-  local GLMMAYAINS_listen GLMMAYAINS_a GLMMAYAINS_web_mode=add GLMMAYAINS_get_mode=get GLMMAYAINS_agent_mode=add GLMMAYAINS_chat_mode GLMMAYAINS_page GLMMAYAINS_p
+  local GLMMAYAINS_port=${GLMMAYAINS_VAL[WEB_PORT]} GLMMAYAINS_listen GLMMAYAINS_a
   if [[ ${GLMMAYAINS_VAL[INTERFACES]} == all ]]; then
     GLMMAYAINS_listen="    listen $GLMMAYAINS_port;"
     [[ ! -e /proc/net/if_inet6 ]] || GLMMAYAINS_listen+=$'\n'"    listen [::]:$GLMMAYAINS_port;"
@@ -1557,49 +1498,9 @@ nginx_site() {
       else GLMMAYAINS_listen+=$'\n'"    listen $GLMMAYAINS_a:$GLMMAYAINS_port;"; fi
     done <<<"$(listen_addresses)"
   fi
-  if [[ $GLMMAYAINS_web == yes ]]; then GLMMAYAINS_web_mode=pass; GLMMAYAINS_get_mode=pass; fi
-  [[ $GLMMAYAINS_agent != yes ]] || GLMMAYAINS_agent_mode=pass
-  if [[ $GLMMAYAINS_web == "$GLMMAYAINS_agent" ]]; then GLMMAYAINS_chat_mode=$GLMMAYAINS_web_mode; else GLMMAYAINS_chat_mode=chat; fi
-
-  echo "# Generated by install-glm-maya.sh; changes are overwritten on re-run."
-  echo "# API key: web page $(key_label "$GLMMAYAINS_web"), agents $(key_label "$GLMMAYAINS_agent"), management always required."
-  if [[ $GLMMAYAINS_get_mode == get ]]; then
-    # The paths the web page only reads: the key is added to GET, any other method keeps
-    # the client's own headers (changing a setting is a management request).
-    cat <<EOF
-
-map \$request_method \$glmmaya_get_auth {
-    default \$http_authorization;
-    GET \$glmmaya_bearer;
-}
-map \$request_method \$glmmaya_get_xkey {
-    default \$http_x_api_key;
-    GET "";
-}
-EOF
-  fi
-  if [[ $GLMMAYAINS_chat_mode == chat ]]; then
-    # 1 = the request comes from the web page; the key is added for that side only.
-    GLMMAYAINS_page=1
-    [[ $GLMMAYAINS_web != yes ]] || GLMMAYAINS_page=0
-    cat <<EOF
-
-map "\$http_sec_fetch_site|\$http_origin|\$http_host" \$glmmaya_from_page {
-    default 0;
-    "~^same-origin\\|" 1;
-    "~^\\|https?://([^|]+)\\|\\1\$" 1;
-}
-map \$glmmaya_from_page \$glmmaya_chat_auth {
-    default \$http_authorization;
-    $GLMMAYAINS_page \$glmmaya_bearer;
-}
-map \$glmmaya_from_page \$glmmaya_chat_xkey {
-    default \$http_x_api_key;
-    $GLMMAYAINS_page "";
-}
-EOF
-  fi
   cat <<EOF
+# Generated by install-glm-maya.sh; changes are overwritten on re-run.
+# The API key is demanded by Maya itself, for everything but its web page and /health.
 
 server {
 $GLMMAYAINS_listen
@@ -1615,32 +1516,20 @@ $GLMMAYAINS_listen
     proxy_set_header Host \$http_host;
     proxy_set_header X-Forwarded-Proto \$scheme;
 
-    # Defines \$glmmaya_bearer ("Bearer <API key>"); readable by root only.
-    include $GLMMAYAINS_NGINX_KEY_FILE;
-
-    # The web page (/, /web/, /fonts/), /health and everything not listed below, with the
-    # client's own headers: Maya demands the key for all of it but the page and /health.
     location / {
         proxy_pass http://127.0.0.1:${GLMMAYAINS_VAL[MAYA_PORT]};
     }
 
-    # What the web page needs for chatting.
+    # Maya's port is set by the installer: changing it through the page is refused (reading
+    # it is not).
+    location ~ ^/api/port/*\$ {
+        limit_except GET {
+            deny all;
+        }
+        proxy_pass http://127.0.0.1:${GLMMAYAINS_VAL[MAYA_PORT]};
+    }
+}
 EOF
-  for GLMMAYAINS_p in /metrics /attach /pdf /api/tokens /v1/strata/stream /v1/strata/cancel; do
-    nginx_location "$GLMMAYAINS_p" "$GLMMAYAINS_web_mode"
-  done
-  printf '\n    # Read by the web page (GET); changing them (POST) is a management request.\n'
-  for GLMMAYAINS_p in /settings /mcp /api/context /api/thinking-budget /api/turbo /api/savings /api/usage /api/update; do
-    nginx_location "$GLMMAYAINS_p" "$GLMMAYAINS_get_mode"
-  done
-  printf '\n    # Used by the web page and by agents.\n'
-  nginx_location /v1/chat/completions "$GLMMAYAINS_chat_mode"
-  printf '\n    # Used by agents.\n'
-  for GLMMAYAINS_p in /v1/messages /v1/responses /v1/models /models /props /tokenize /detokenize /apply-template; do
-    nginx_location "$GLMMAYAINS_p" "$GLMMAYAINS_agent_mode"
-  done
-  nginx_location /v1/responses/ "$GLMMAYAINS_agent_mode" prefix
-  echo "}"
 }
 
 write_nginx() {
@@ -1893,7 +1782,7 @@ expect_code() {
 }
 
 smoke_test() {
-  local GLMMAYAINS_base="http://127.0.0.1:${GLMMAYAINS_VAL[WEB_PORT]}" GLMMAYAINS_auth GLMMAYAINS_want GLMMAYAINS_out GLMMAYAINS_code GLMMAYAINS_ctx
+  local GLMMAYAINS_base="http://127.0.0.1:${GLMMAYAINS_VAL[WEB_PORT]}" GLMMAYAINS_auth GLMMAYAINS_out GLMMAYAINS_code GLMMAYAINS_ctx
   wait_health
   GLMMAYAINS_auth="Authorization: Bearer $GLMMAYAINS_API_KEY"
   info "Testing through the web server (port ${GLMMAYAINS_VAL[WEB_PORT]})"
@@ -1901,17 +1790,20 @@ smoke_test() {
   expect_code "web page" 200 "$GLMMAYAINS_base/"
   expect_code "management path /status without the API key is refused" 401 "$GLMMAYAINS_base/status"
   expect_code "management path /status with the API key" 200 "$GLMMAYAINS_base/status" -H "$GLMMAYAINS_auth"
-  GLMMAYAINS_want=200; [[ ${GLMMAYAINS_VAL[WEB_API_KEY]} != yes ]] || GLMMAYAINS_want=401
-  expect_code "/metrics without the API key (web page: $(key_label "${GLMMAYAINS_VAL[WEB_API_KEY]}"))" "$GLMMAYAINS_want" "$GLMMAYAINS_base/metrics"
-  GLMMAYAINS_want=200; [[ ${GLMMAYAINS_VAL[AGENT_API_KEY]} != yes ]] || GLMMAYAINS_want=401
-  expect_code "/v1/models without the API key (agents: $(key_label "${GLMMAYAINS_VAL[AGENT_API_KEY]}"))" "$GLMMAYAINS_want" "$GLMMAYAINS_base/v1/models"
+  expect_code "/metrics (web page) without the API key is refused" 401 "$GLMMAYAINS_base/metrics"
+  expect_code "/v1/models (agents) without the API key is refused" 401 "$GLMMAYAINS_base/v1/models"
+  expect_code "/v1/chat/completions without the API key is refused" 401 "$GLMMAYAINS_base/v1/chat/completions" \
+    -H 'Content-Type: application/json' -d '{}'
+  # The body names no port: should the request reach Maya after all, Maya refuses it (400).
+  expect_code "a change of Maya's port is refused by the web server, also with the API key" 403 "$GLMMAYAINS_base/api/port" \
+    -H "$GLMMAYAINS_auth" -H 'Content-Type: application/json' -d '{}'
   GLMMAYAINS_out=$(curl -s --fail --max-time 20 -H "$GLMMAYAINS_auth" "$GLMMAYAINS_base/v1/models") || die "test failed: /v1/models with the API key"
   GLMMAYAINS_ctx=$(json_get - data 0 context_length <<<"$GLMMAYAINS_out")
   [[ $GLMMAYAINS_ctx == "${GLMMAYAINS_VAL[CTX_SIZE]}" ]] \
     || die "test failed: /v1/models reports the context size ${GLMMAYAINS_ctx:-none}, expected ${GLMMAYAINS_VAL[CTX_SIZE]}"
   info "Test passed: /v1/models reports the context size $GLMMAYAINS_ctx"
   check_thinking "$GLMMAYAINS_base" "$GLMMAYAINS_auth"
-  info "Requesting a short chat completion"
+  info "Requesting a short chat completion with the API key"
   GLMMAYAINS_out=$(curl -s -w '\n%{http_code}' --max-time 900 -H 'Content-Type: application/json' -H "$GLMMAYAINS_auth" \
     -d "{\"model\": \"${GLMMAYAINS_MODEL_ID:-$GLMMAYAINS_MODEL_NAME}\", \"messages\": [{\"role\": \"user\", \"content\": \"Say hello.\"}], \"max_tokens\": 32}" \
     "$GLMMAYAINS_base/v1/chat/completions") || die "cannot connect to the web server on port ${GLMMAYAINS_VAL[WEB_PORT]}"
@@ -1968,15 +1860,11 @@ $GLMMAYAINS_MODEL (${GLMMAYAINS_VAL[QUANT]}) with Project Maya $GLMMAYAINS_MAYA_
   Logs            : journalctl -u $GLMMAYAINS_UNIT
                     $(maya_log)
   Settings        : $GLMMAYAINS_CONF_FILE
-  API key         : web page $(key_label "${GLMMAYAINS_VAL[WEB_API_KEY]}"), agents $(key_label "${GLMMAYAINS_VAL[AGENT_API_KEY]}"), management always required
+  API key         : required for the web chat page, coding agents and management
                     sudo sed -n 's/^MAYA_API_KEY=//p' $GLMMAYAINS_ENV_FILE
+                    (web page: enter it under Settings > Connect your tools, once
+                    in each browser; coding agents: give it as their API key)
 EOF
-  if [[ ${GLMMAYAINS_VAL[AGENT_API_KEY]} != yes ]]; then
-    echo "                    (agents that insist on an API key can be given any non-empty string)"
-  fi
-  if [[ ${GLMMAYAINS_VAL[WEB_API_KEY]} == yes ]]; then
-    echo "                    (enter the key in the settings of the web page)"
-  fi
   echo
 }
 
